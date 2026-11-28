@@ -51,6 +51,10 @@ export interface StoredApiToken extends ApiTokenRecord {
   tokenHash: string;
 }
 
+export interface StoredSession extends UserSessionInfo {
+  tokenHash?: string;
+}
+
 export interface StoredNode {
   id: string;
   name: string;
@@ -75,7 +79,7 @@ export interface TokenRecord {
 export interface DatabaseState {
   users: StoredUser[];
   roles: RoleDefinition[];
-  sessions: UserSessionInfo[];
+  sessions: StoredSession[];
   apiTokens: StoredApiToken[];
   nodes: StoredNode[];
   servers: ServerRecord[];
@@ -426,7 +430,7 @@ export const DEFAULT_SETTINGS: PlatformSettings = {
   faviconUrl: '',
   websiteDomain: 'atlashost.local',
   websiteDescription: 'Minecraft Server Hosting & Node Orchestration Control Plane',
-  tagline: 'Game Server Control Plane',
+  tagline: 'Minecraft Server Control Plane',
   accentColor: 'blue',
   themeMode: 'dark',
   nodeName: 'local-node-01',
@@ -609,6 +613,10 @@ class Store {
     }
     if (this.state.settings.smtp?.senderName === 'AxoraCloud') {
       this.state.settings.smtp.senderName = 'ATLAS host';
+      changed = true;
+    }
+    if (!this.state.settings.tagline || this.state.settings.tagline === 'Game Server Control Plane') {
+      this.state.settings.tagline = 'Minecraft Server Control Plane';
       changed = true;
     }
 
@@ -1022,12 +1030,19 @@ class Store {
 
   // Sessions & API Tokens
   public getSessions(userId?: string): UserSessionInfo[] {
-    return userId
-      ? this.state.sessions.filter((s) => s.userId === userId)
-      : this.state.sessions;
+    const now = Date.now();
+    const active = this.state.sessions.filter(
+      (s) => !s.expiresAt || new Date(s.expiresAt).getTime() > now
+    );
+    const list = userId ? active.filter((s) => s.userId === userId) : active;
+    return list.map(({ tokenHash: _omit, ...pub }) => pub);
   }
 
-  public addSession(session: UserSessionInfo): void {
+  public addSession(session: StoredSession): void {
+    const now = Date.now();
+    this.state.sessions = this.state.sessions.filter(
+      (s) => !s.expiresAt || new Date(s.expiresAt).getTime() > now
+    );
     this.state.sessions.unshift(session);
     if (this.state.sessions.length > 200) {
       this.state.sessions = this.state.sessions.slice(0, 200);
@@ -1035,10 +1050,38 @@ class Store {
     this.persist();
   }
 
+  public findSessionById(sessionId: string): StoredSession | undefined {
+    const now = Date.now();
+    const s = this.state.sessions.find((x) => x.id === sessionId);
+    if (!s) return undefined;
+    if (s.expiresAt && new Date(s.expiresAt).getTime() <= now) {
+      this.removeSession(s.id);
+      return undefined;
+    }
+    return s;
+  }
+
+  public findSessionByTokenHash(tokenHash: string): StoredSession | undefined {
+    const now = Date.now();
+    const s = this.state.sessions.find((x) => x.tokenHash === tokenHash);
+    if (!s) return undefined;
+    if (s.expiresAt && new Date(s.expiresAt).getTime() <= now) {
+      this.removeSession(s.id);
+      return undefined;
+    }
+    return s;
+  }
+
   public touchSession(sessionId: string): void {
     const s = this.state.sessions.find((x) => x.id === sessionId);
     if (s) {
-      s.lastActiveAt = new Date().toISOString();
+      const prevActive = new Date(s.lastActiveAt || 0).getTime();
+      const now = Date.now();
+      s.lastActiveAt = new Date(now).toISOString();
+      if (now - prevActive > 5 * 60 * 1000) {
+        s.expiresAt = new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
+        this.persist();
+      }
     }
   }
 

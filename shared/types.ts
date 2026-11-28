@@ -135,6 +135,7 @@ export interface UserSessionInfo {
   userAgent: string;
   createdAt: string;
   lastActiveAt: string;
+  expiresAt?: string;
   current?: boolean;
 }
 

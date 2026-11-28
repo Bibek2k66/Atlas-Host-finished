@@ -95,7 +95,7 @@ export function ConsoleView({
   }, [logs.length, autoScroll]);
 
   async function handlePower(
-    action: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill' | 'simulate-crash'
+    action: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill'
   ) {
     setBusyPower(true);
     try {
@@ -323,16 +323,6 @@ export function ConsoleView({
               <span>Server Activity History ({server.activityHistory?.length || 0})</span>
             </div>
             <div className="flex items-center gap-2">
-              {isRunning && (
-                <button
-                  type="button"
-                  disabled={busyPower}
-                  onClick={() => handlePower('simulate-crash')}
-                  className="px-2.5 py-1 rounded bg-red-600/15 hover:bg-red-600/25 border border-red-500/30 text-[11px] text-red-500"
-                >
-                  Test Crash Detection
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setShowActivityDrawer(false)}

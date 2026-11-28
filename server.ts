@@ -78,21 +78,36 @@ import { runtime } from './server/runtime.ts';
 import {
   buildTotpUri,
   checkRateLimit,
+  clearSessionCookie,
   extractBearerToken,
   generateApiToken,
+  generateSessionToken,
   generateTotpSecret,
   getClientIp,
   hasPermission,
   hashApiToken,
   hashPassword,
+  hashSessionToken,
   isAdminRole,
   isStaffRole,
+  parseCookies,
   resolveConfinedPath,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
   signSessionToken,
+  verifyCsrfForCookieAuth,
   verifyPassword,
   verifySessionToken,
   verifyTotpCode,
 } from './server/security.ts';
+import {
+  assembleAndFinalizeUpload,
+  cancelUploadSession,
+  cleanupStaleUploads,
+  initUploadSession,
+  loadUploadMeta,
+  saveUploadChunk,
+} from './server/uploads.ts';
 import { DATA_ROOT, store, type StoredUser } from './server/store.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { findPostgresUserByEmail, upsertPostgresUser } from './src/db/repository.ts';
@@ -164,6 +179,14 @@ function cleanupUploadedFiles(files: Express.Multer.File | Express.Multer.File[]
 
 function resolveAuth(token: string | null): { user: StoredUser; sessionId?: string } | null {
   if (!token) return null;
+  if (token.startsWith('atlas_sess_')) {
+    const sess = store.findSessionByTokenHash(hashSessionToken(token));
+    if (!sess) return null;
+    const user = store.findUserById(sess.userId);
+    if (!user || user.suspended) return null;
+    store.touchSession(sess.id);
+    return { user, sessionId: sess.id };
+  }
   if (token.startsWith('atlas_')) {
     const rec = store.findApiTokenByHash(hashApiToken(token));
     if (!rec) return null;
@@ -176,6 +199,8 @@ function resolveAuth(token: string | null): { user: StoredUser; sessionId?: stri
   const user = store.findUserById(payload.userId);
   if (!user || user.suspended) return null;
   if (payload.sessionId) {
+    const activeSession = store.findSessionById(payload.sessionId);
+    if (!activeSession) return null;
     store.touchSession(payload.sessionId);
   }
   return { user, sessionId: payload.sessionId };
@@ -183,13 +208,30 @@ function resolveAuth(token: string | null): { user: StoredUser; sessionId?: stri
 
 async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const ip = getClientIp(req);
-  const limit = store.getSettings().rateLimitPerMin || 180;
-  const rl = checkRateLimit(`api:${ip}`, limit, 60_000);
+  const baseLimit = store.getSettings().rateLimitPerMin || 180;
+  const isChunkTransfer = req.path.includes('/files/upload/');
+  const limit = isChunkTransfer ? Math.max(baseLimit, 2400) : baseLimit;
+  const rl = checkRateLimit(isChunkTransfer ? `upload:${ip}` : `api:${ip}`, limit, 60_000);
   if (!rl.allowed) {
     res.status(429).json({ error: 'Rate limit exceeded. Slow down requests and retry shortly.' });
     return;
   }
-  const token = extractBearerToken(req);
+  const bearerToken = extractBearerToken(req);
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+
+  const token = bearerToken || cookieToken;
+  const authMethod: 'bearer' | 'cookie' | null = bearerToken ? 'bearer' : cookieToken ? 'cookie' : null;
+
+  if (
+    authMethod === 'cookie' &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+    !verifyCsrfForCookieAuth(req)
+  ) {
+    res.status(403).json({ error: 'Cross-site request rejected' });
+    return;
+  }
+
   const auth = resolveAuth(token);
   if (auth) {
     req.authUser = auth.user;
@@ -198,9 +240,9 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     return;
   }
 
-  if (token) {
+  if (bearerToken) {
     try {
-      const decoded = await adminAuth.verifyIdToken(token);
+      const decoded = await adminAuth.verifyIdToken(bearerToken);
       if (decoded && decoded.email) {
         const upserted = store.upsertFirebaseUser({
           uid: decoded.uid,
@@ -301,6 +343,7 @@ function getAllSupportedVersions(): string[] {
 }
 
 async function startApplication(): Promise<void> {
+  cleanupStaleUploads();
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '8mb' }));
@@ -319,7 +362,30 @@ async function startApplication(): Promise<void> {
     if (reqUrl.pathname !== '/ws') {
       return;
     }
-    const token = reqUrl.searchParams.get('token');
+    const queryToken = reqUrl.searchParams.get('token');
+    const cookies = parseCookies(request.headers.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+    if (!queryToken && cookieToken && request.headers.origin) {
+      const forwardedHost = request.headers['x-forwarded-host'];
+      const expectedHost = (
+        typeof forwardedHost === 'string' && forwardedHost.trim()
+          ? forwardedHost.split(',')[0].trim()
+          : request.headers.host || ''
+      ).toLowerCase();
+      try {
+        const originHost = new URL(request.headers.origin).host.toLowerCase();
+        if (!expectedHost || originHost !== expectedHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+    const token = queryToken || cookieToken;
     const auth = resolveAuth(token);
     if (!auth) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -598,6 +664,7 @@ async function startApplication(): Promise<void> {
     });
 
     const sessionId = crypto.randomUUID();
+    const { rawToken, tokenHash, expiresAt } = generateSessionToken();
     store.addSession({
       id: sessionId,
       userId: newUser.id,
@@ -606,11 +673,13 @@ async function startApplication(): Promise<void> {
       userAgent: String(req.headers['user-agent'] || 'Web Browser').slice(0, 120),
       createdAt: nowIso,
       lastActiveAt: nowIso,
+      expiresAt,
+      tokenHash,
     });
 
-    const token = signSessionToken({ userId: newUser.id, sessionId, role: newUser.role });
+    setSessionCookie(res, rawToken);
     res.status(201).json({
-      token,
+      token: rawToken,
       user: store.toPublicUser(newUser),
       verificationCodeSent: settings.requireEmailVerification,
       verificationPreviewCode: verificationCode,
@@ -725,6 +794,7 @@ async function startApplication(): Promise<void> {
     const nowIso = new Date().toISOString();
     store.updateUser(user.id, { lastLoginAt: nowIso });
     const sessionId = crypto.randomUUID();
+    const { rawToken, tokenHash, expiresAt } = generateSessionToken();
     store.addSession({
       id: sessionId,
       userId: user.id,
@@ -733,6 +803,8 @@ async function startApplication(): Promise<void> {
       userAgent: String(req.headers['user-agent'] || 'Web Browser').slice(0, 120),
       createdAt: nowIso,
       lastActiveAt: nowIso,
+      expiresAt,
+      tokenHash,
     });
 
     if (isStaffRole(user.role)) {
@@ -748,9 +820,9 @@ async function startApplication(): Promise<void> {
       });
     }
 
-    const token = signSessionToken({ userId: user.id, sessionId, role: user.role });
+    setSessionCookie(res, rawToken);
     res.json({
-      token,
+      token: rawToken,
       user: store.toPublicUser(user),
     });
   });
@@ -807,6 +879,7 @@ async function startApplication(): Promise<void> {
 
       const nowIso = new Date().toISOString();
       const sessionId = crypto.randomUUID();
+      const { rawToken, tokenHash, expiresAt } = generateSessionToken();
       store.addSession({
         id: sessionId,
         userId: user.id,
@@ -815,6 +888,8 @@ async function startApplication(): Promise<void> {
         userAgent: String(req.headers['user-agent'] || 'Web Browser').slice(0, 120),
         createdAt: nowIso,
         lastActiveAt: nowIso,
+        expiresAt,
+        tokenHash,
       });
 
       if (created) {
@@ -826,9 +901,9 @@ async function startApplication(): Promise<void> {
         });
       }
 
-      const token = signSessionToken({ userId: user.id, sessionId, role: user.role });
+      setSessionCookie(res, rawToken);
       res.json({
-        token,
+        token: rawToken,
         user: store.toPublicUser(user),
       });
     } catch (err) {
@@ -841,11 +916,17 @@ async function startApplication(): Promise<void> {
     if (req.authSessionId) {
       store.removeSession(req.authSessionId);
     }
+    clearSessionCookie(res);
     res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: store.toPublicUser(req.authUser!) });
+    const wsToken = signSessionToken({
+      userId: req.authUser!.id,
+      sessionId: req.authSessionId,
+      role: req.authUser!.role,
+    });
+    res.json({ user: store.toPublicUser(req.authUser!), wsToken });
   });
 
   app.post('/api/auth/change-credentials', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1378,7 +1459,7 @@ async function startApplication(): Promise<void> {
     const server = getAuthorizedServer(req, res);
     if (!server) return;
     const { action } = req.body as {
-      action?: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill' | 'simulate-crash';
+      action?: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill';
     };
 
     try {
@@ -1391,8 +1472,6 @@ async function startApplication(): Promise<void> {
         updated = runtime.stopServer(server.id, false, true, req.authUser!.username);
       } else if (action === 'restart') {
         updated = runtime.restartServer(server.id, req.authUser!.username);
-      } else if (action === 'simulate-crash') {
-        updated = runtime.triggerCrash(server.id, 'Watchdog simulated tick watchdog stall');
       } else {
         res.status(400).json({ error: 'Invalid power action' });
         return;
@@ -1520,7 +1599,7 @@ async function startApplication(): Promise<void> {
     const server = getAuthorizedServer(req, res);
     if (!server) return;
     const { action, playerName, reason } = req.body as {
-      action?: 'join' | 'leave' | 'kick' | 'ban' | 'unban' | 'whitelist_add' | 'whitelist_remove' | 'op' | 'deop';
+      action?: 'kick' | 'ban' | 'unban' | 'whitelist_add' | 'whitelist_remove' | 'op' | 'deop';
       playerName?: string;
       reason?: string;
     };
@@ -1532,9 +1611,7 @@ async function startApplication(): Promise<void> {
     try {
       let updated;
       const actor = req.authUser!.username;
-      if (action === 'join') updated = runtime.joinServer(server.id, pName);
-      else if (action === 'leave') updated = runtime.leaveServer(server.id, pName);
-      else if (action === 'kick') updated = runtime.kickPlayer(server.id, pName, reason, actor);
+      if (action === 'kick') updated = runtime.kickPlayer(server.id, pName, reason, actor);
       else if (action === 'ban') updated = runtime.banPlayer(server.id, pName, reason, actor);
       else if (action === 'unban') updated = runtime.unbanPlayer(server.id, pName, actor);
       else if (action === 'whitelist_add') updated = runtime.setWhitelistPlayer(server.id, pName, true, actor);
@@ -1957,6 +2034,175 @@ async function startApplication(): Promise<void> {
       }
     }
   );
+
+  // Persistent Chunked File Upload Routes (resumable across refresh, fast parallel binary chunks)
+  app.post('/api/servers/:id/files/upload/init', requireAuth, (req: AuthenticatedRequest, res) => {
+    const server = getAuthorizedServer(req, res);
+    if (!server) return;
+    const { directory, relativePath, fileName, fileSize, extract, chunkSize } = req.body as {
+      directory?: string;
+      relativePath?: string;
+      fileName?: string;
+      fileSize?: number;
+      extract?: boolean;
+      chunkSize?: number;
+    };
+    const cleanName = String(fileName || '').trim();
+    if (!cleanName || typeof fileSize !== 'number' || !Number.isFinite(fileSize) || fileSize < 0) {
+      res.status(400).json({ error: 'Valid fileName and numeric fileSize are required' });
+      return;
+    }
+    try {
+      const meta = initUploadSession({
+        server,
+        userId: req.authUser!.id,
+        directory: String(directory || ''),
+        relativePath: typeof relativePath === 'string' ? relativePath : undefined,
+        fileName: cleanName,
+        fileSize,
+        extract: Boolean(extract),
+        chunkSize,
+      });
+      res.status(201).json({
+        uploadId: meta.uploadId,
+        chunkSize: meta.chunkSize,
+        totalChunks: meta.totalChunks,
+        uploadedChunks: meta.uploadedChunks,
+        status: meta.status,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.put(
+    '/api/servers/:id/files/upload/:uploadId/chunk/:index',
+    requireAuth,
+    express.raw({ type: ['application/octet-stream', '*/*'], limit: '16mb' }),
+    async (req: AuthenticatedRequest, res) => {
+      const server = getAuthorizedServer(req, res);
+      if (!server) return;
+      const uploadId = String(req.params.uploadId || '');
+      const index = Number(req.params.index);
+      const meta = loadUploadMeta(uploadId);
+      if (!meta) {
+        res.status(404).json({ error: 'Upload session not found or expired' });
+        return;
+      }
+      if (meta.serverId !== server.id) {
+        res.status(403).json({ error: 'Upload session does not belong to this server' });
+        return;
+      }
+      try {
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const updated = await saveUploadChunk(uploadId, index, buf);
+        res.json({
+          ok: true,
+          uploadId: updated.uploadId,
+          index,
+          uploadedChunks: updated.uploadedChunks,
+          status: updated.status,
+        });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get('/api/servers/:id/files/upload/:uploadId/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    const server = getAuthorizedServer(req, res);
+    if (!server) return;
+    const uploadId = String(req.params.uploadId || '');
+    const meta = loadUploadMeta(uploadId);
+    if (!meta) {
+      res.status(404).json({ error: 'Upload session not found or expired' });
+      return;
+    }
+    if (meta.serverId !== server.id) {
+      res.status(403).json({ error: 'Upload session does not belong to this server' });
+      return;
+    }
+    res.json({
+      uploadId: meta.uploadId,
+      status: meta.status,
+      uploadedChunks: meta.uploadedChunks,
+      totalChunks: meta.totalChunks,
+      error: meta.error,
+      filesExtracted: meta.filesExtracted,
+      uploadedLabel: meta.uploadedLabel,
+      server: meta.status === 'completed' ? runtime.enrichServer(server) : undefined,
+    });
+  });
+
+  app.post('/api/servers/:id/files/upload/:uploadId/complete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const server = getAuthorizedServer(req, res);
+    if (!server) return;
+    const uploadId = String(req.params.uploadId || '');
+    const meta = loadUploadMeta(uploadId);
+    if (!meta) {
+      res.status(404).json({ error: 'Upload session not found or expired' });
+      return;
+    }
+    if (meta.serverId !== server.id) {
+      res.status(403).json({ error: 'Upload session does not belong to this server' });
+      return;
+    }
+    try {
+      const actor = req.authUser!.username;
+      const updated = await assembleAndFinalizeUpload(uploadId, actor, ({ server: srv, uploadedLabel, destDir }) => {
+        runtime.appendLog(
+          srv.id,
+          'SYSTEM',
+          'FileManager',
+          `Uploaded ${uploadedLabel} to /${destDir || ''}`
+        );
+        runtime.recordFileOperation(
+          srv.id,
+          'upload',
+          destDir || '/',
+          actor,
+          `Uploaded: ${uploadedLabel}`
+        );
+        runtime.emitUserNotification({
+          userId: srv.ownerId,
+          type: 'file_upload',
+          title: `File Uploaded (${srv.name})`,
+          message: `Uploaded ${uploadedLabel} to /${destDir || ''}.`,
+          serverId: srv.id,
+        });
+        runtime.broadcast({
+          type: 'server:update',
+          serverId: srv.id,
+          payload: runtime.enrichServer(srv),
+        });
+      });
+      res.json({
+        uploadId: updated.uploadId,
+        status: updated.status,
+        uploadedChunks: updated.uploadedChunks,
+        totalChunks: updated.totalChunks,
+        error: updated.error,
+        filesExtracted: updated.filesExtracted,
+        uploadedLabel: updated.uploadedLabel,
+        server: updated.status === 'completed' ? runtime.enrichServer(server) : undefined,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/servers/:id/files/upload/:uploadId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const server = getAuthorizedServer(req, res);
+    if (!server) return;
+    const uploadId = String(req.params.uploadId || '');
+    const meta = loadUploadMeta(uploadId);
+    if (meta && meta.serverId !== server.id) {
+      res.status(403).json({ error: 'Upload session does not belong to this server' });
+      return;
+    }
+    cancelUploadSession(uploadId);
+    res.json({ ok: true });
+  });
 
   // ---------------------------------------------------------------------------
   // Server Properties, Plugins/Mods Marketplace, Optimizations & Backups
