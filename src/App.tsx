@@ -1126,6 +1126,10 @@ export default function App() {
               ))}
           </motion.div>
         </main>
+        <a href="https://www.youtube.com/@BivexOfficial" target="_blank" rel="noopener noreferrer"
+          className="fixed bottom-3 right-4 z-50 rounded-full border border-red-500/30 bg-zinc-950/95 px-3 py-1.5 text-[11px] font-semibold tracking-wide text-white shadow-lg hover:bg-red-600 transition-colors">
+          YT: @BivexOfficial
+        </a>
       </div>
     </div>
   );

@@ -99,6 +99,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   const [extractOnUpload, setExtractOnUpload] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [transferProgress, setTransferProgress] = useState<string | null>(null);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
 
   const [editingFile, setEditingFile] = useState<{
     path: string;
@@ -344,9 +345,10 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
 
   async function uploadFileList(files: FileList | File[]) {
     if (files.length === 0) return;
+    setUploadPercent(0);
     setTransferProgress(`Uploading ${files.length} file(s)...`);
     try {
-      const res = await api.uploadFiles(server.id, currentPath, files, extractOnUpload);
+      const res = await api.uploadFiles(server.id, currentPath, files, extractOnUpload, setUploadPercent);
       onServerUpdate(res.server);
       onNotify(
         `Uploaded ${res.uploaded.join(', ')}${extractOnUpload ? ' (auto-extracted ZIPs)' : ''}`
@@ -356,6 +358,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       onNotify((err as Error).message, true);
     } finally {
       setTransferProgress(null);
+      setUploadPercent(null);
     }
   }
 
@@ -597,6 +600,29 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
+      {/* Public IP setup guide */}
+      <section className="obsidian-panel rounded-xl p-4 sm:p-5 border border-cyan-500/25 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Make your Minecraft server public with playit.gg</h3>
+            <p className="text-xs text-zinc-500 mt-1">Use a Playit tunnel if your host does not provide a directly reachable public IP.</p>
+          </div>
+          <a href="https://playit.gg/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center justify-center rounded-lg bg-cyan-600 hover:bg-cyan-500 px-4 py-2 text-xs font-semibold text-white">Add / Open playit.gg ↗</a>
+        </div>
+        <div className="rounded-lg bg-cyan-500/5 border border-cyan-500/20 p-3 text-xs text-zinc-600 dark:text-zinc-300">
+          <p className="font-semibold text-zinc-800 dark:text-zinc-100 mb-2">Step-by-step setup</p>
+          <ol className="list-decimal pl-4 space-y-1.5">
+            <li>Open <a className="text-cyan-600 dark:text-cyan-400 underline" href="https://playit.gg/" target="_blank" rel="noopener noreferrer">playit.gg</a> and create a free account.</li>
+            <li>Download the Playit agent for the operating system where this Minecraft server is running.</li>
+            <li>Run the agent on the same machine/container as the Minecraft server and follow its login link to connect it to your account.</li>
+            <li>In the Playit dashboard, create a tunnel and choose <b>Minecraft Java</b> (or Bedrock if you run Bedrock).</li>
+            <li>Set the local destination to <b>127.0.0.1</b> and your server's actual game port (commonly <b>25565</b> for Java).</li>
+            <li>Start the tunnel. Copy the public address and port shown by Playit and share it with players.</li>
+          </ol>
+          <p className="mt-2 text-amber-700 dark:text-amber-300">Important: keep the Playit agent running. If your host blocks running agents or outbound connections, ask the host to enable it. The Minecraft game port is not the panel website port.</p>
+        </div>
+      </section>
+
       {/* Toolbar */}
       <div className="obsidian-panel rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
@@ -712,8 +738,14 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       </div>
 
       {transferProgress && (
-        <div className="px-4 py-2.5 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs font-mono text-blue-600 dark:text-blue-300">
-          {transferProgress}
+        <div className="px-4 py-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs font-mono text-blue-600 dark:text-blue-300 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <span>{transferProgress}</span>
+            {uploadPercent !== null && <span className="font-semibold tabular-nums">{uploadPercent}%</span>}
+          </div>
+          {uploadPercent !== null && <div className="h-2.5 w-full rounded-full bg-blue-950/15 dark:bg-zinc-800 overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadPercent}>
+            <div className="h-full rounded-full bg-blue-500 transition-[width] duration-150" style={{ width: `${uploadPercent}%` }} />
+          </div>}
         </div>
       )}
 

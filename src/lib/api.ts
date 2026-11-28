@@ -443,20 +443,37 @@ export const api = {
       `/api/servers/${id}/files?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' }
     ),
-  uploadFiles: (id: string, directory: string, files: FileList | File[], extract: boolean = false) => {
+  uploadFiles: (
+    id: string,
+    directory: string,
+    files: FileList | File[],
+    extract: boolean = false,
+    onProgress?: (percent: number) => void
+  ): Promise<{ ok: boolean; uploaded: string[]; server: ServerWithMetrics }> => {
     const form = new FormData();
     form.append('directory', directory);
     form.append('extract', String(extract));
-    for (const f of Array.from(files)) {
-      form.append('files', f);
-    }
-    return apiRequest<{ ok: boolean; uploaded: string[]; server: ServerWithMetrics }>(
-      `/api/servers/${id}/files/upload`,
-      {
-        method: 'POST',
-        body: form,
-      }
-    );
+    for (const file of Array.from(files)) form.append('files', file);
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/servers/${id}/files/upload`);
+      const token = getAuthToken();
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress?.(Math.min(100, Math.round(event.loaded / event.total * 100)));
+      };
+      xhr.onload = () => {
+        let data: any = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch { /* invalid response */ }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100);
+          resolve(data);
+        } else reject(new Error(data.error || `Upload failed (${xhr.status})`));
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading. Check your connection and server logs.'));
+      xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+      xhr.send(form);
+    });
   },
 
   // Properties, Plugins & Optimizations
