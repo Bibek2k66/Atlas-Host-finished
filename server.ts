@@ -39,8 +39,8 @@ import {
   deleteServerWorkspace,
   deleteWorld,
   exportWorldZip,
-  extractUploadedZipFile,
-  extractZipToServer,
+  extractUploadedZipFileAsync,
+  extractZipToServerAsync,
   getBackupZipBuffer,
   getPluginOrModFolder,
   getServerRoot,
@@ -1917,22 +1917,29 @@ async function startApplication(): Promise<void> {
     }
   });
 
-  app.post('/api/servers/:id/files/extract', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/servers/:id/files/extract', requireAuth, async (req: AuthenticatedRequest, res) => {
     const server = getAuthorizedServer(req, res);
     if (!server) return;
-    const { zipPath, destDir } = req.body as { zipPath?: string; destDir?: string };
+    const { zipPath, destDir, deleteAfter } = req.body as {
+      zipPath?: string;
+      destDir?: string;
+      deleteAfter?: boolean;
+    };
     if (!zipPath) {
       res.status(400).json({ error: 'zipPath is required' });
       return;
     }
     try {
-      const result = extractZipToServer(server.id, zipPath, String(destDir || ''), server.diskLimitMb);
+      const result = await extractZipToServerAsync(server.id, zipPath, String(destDir || ''), server.diskLimitMb);
+      if (deleteAfter) {
+        deleteServerEntry(server.id, zipPath);
+      }
       runtime.recordFileOperation(
         server.id,
         'extract',
         zipPath,
         req.authUser!.username,
-        `Extracted ${result.filesExtracted} files (${result.totalBytes} bytes)`,
+        `Unzipped ${result.filesExtracted} files (${result.totalBytes} bytes)${deleteAfter ? ' and removed archive' : ''}`,
         destDir || '/'
       );
       res.json({ ok: true, ...result, server: runtime.enrichServer(server) });
@@ -1962,7 +1969,7 @@ async function startApplication(): Promise<void> {
     '/api/servers/:id/files/upload',
     requireAuth,
     upload.array('files', 200),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const uploadedFiles = req.files as Express.Multer.File[] | undefined;
       const server = getAuthorizedServer(req, res);
       if (!server) {
@@ -1995,7 +2002,7 @@ async function startApplication(): Promise<void> {
         const savedNames: string[] = [];
         for (const file of uploadedFiles) {
           if (extractZip && file.originalname.toLowerCase().endsWith('.zip')) {
-            const ext = extractUploadedZipFile(server.id, file.path, targetDir, server.diskLimitMb);
+            const ext = await extractUploadedZipFileAsync(server.id, file.path, targetDir, server.diskLimitMb);
             savedNames.push(`${file.originalname} (${ext.filesExtracted} extracted)`);
           } else {
             const safeName = path.basename(file.originalname).replace(/[/\\?%*:|"<>]/g, '_');
@@ -2271,7 +2278,7 @@ async function startApplication(): Promise<void> {
     '/api/servers/:id/plugins/upload',
     requireAuth,
     upload.single('file'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const server = getAuthorizedServer(req, res);
       if (!server) {
         cleanupUploadedFiles(req.file);
@@ -2285,7 +2292,7 @@ async function startApplication(): Promise<void> {
       try {
         const folder = getPluginOrModFolder(server.software);
         if (file.originalname.toLowerCase().endsWith('.zip')) {
-          const ext = extractUploadedZipFile(server.id, file.path, folder, server.diskLimitMb);
+          const ext = await extractUploadedZipFileAsync(server.id, file.path, folder, server.diskLimitMb);
           runtime.recordServerActivity(
             server.id,
             'Modpack Installed',

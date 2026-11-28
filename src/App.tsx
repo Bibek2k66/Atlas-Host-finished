@@ -1299,6 +1299,11 @@ export default function App() {
                         style={{ width: `${job.status === 'assembling' ? 100 : pct}%` }}
                       />
                     </div>
+                    {job.status === 'error' && job.error && (
+                      <div className="text-[10px] font-mono text-red-500 truncate" title={job.error}>
+                        {job.error}
+                      </div>
+                    )}
                   </div>
                 );
               })}

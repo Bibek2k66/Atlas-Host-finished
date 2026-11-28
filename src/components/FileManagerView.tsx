@@ -24,6 +24,7 @@ import {
   Code2,
   CheckSquare,
   RotateCcw,
+  PackageOpen,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import {
@@ -134,6 +135,11 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
     paths: string[];
     targetValue: string;
   } | null>(null);
+  const [unzipModal, setUnzipModal] = useState<{
+    zipPaths: string[];
+    destDir: string;
+    deleteAfter: boolean;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -188,6 +194,14 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   async function openEntry(entry: FileEntry) {
     if (entry.isDirectory) {
       await loadDirectory(entry.path);
+      return;
+    }
+    if (entry.extension.toLowerCase() === '.zip' || entry.name.toLowerCase().endsWith('.zip')) {
+      setUnzipModal({
+        zipPaths: [entry.path],
+        destDir: currentPath,
+        deleteAfter: false,
+      });
       return;
     }
     try {
@@ -309,11 +323,41 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   }
 
   async function handleExtractZip(entry: FileEntry) {
-    setTransferProgress(`Extracting ${entry.name}...`);
+    setTransferProgress(`Unzipping ${entry.name}...`);
     try {
-      const res = await api.extractZip(server.id, entry.path, currentPath);
+      const res = await api.extractZip(server.id, entry.path, currentPath, false);
       onServerUpdate(res.server);
-      onNotify(`Extracted ${res.filesExtracted} files from ${entry.name}`);
+      onNotify(`Unzipped ${res.filesExtracted} files from ${entry.name}`);
+      await loadDirectory(currentPath);
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setTransferProgress(null);
+    }
+  }
+
+  async function handleUnzipModalSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!unzipModal || unzipModal.zipPaths.length === 0) return;
+    const cleanDest = unzipModal.destDir.trim().replace(/^\/+|\/+$/g, '');
+    setTransferProgress(
+      `Unzipping ${unzipModal.zipPaths.length} archive${unzipModal.zipPaths.length === 1 ? '' : 's'}...`
+    );
+    try {
+      let totalFiles = 0;
+      let latestServer: ServerWithMetrics | null = null;
+      for (const zp of unzipModal.zipPaths) {
+        const res = await api.extractZip(server.id, zp, cleanDest, unzipModal.deleteAfter);
+        totalFiles += res.filesExtracted;
+        latestServer = res.server;
+      }
+      if (latestServer) onServerUpdate(latestServer);
+      onNotify(
+        `Unzipped ${totalFiles} file${totalFiles === 1 ? '' : 's'} into /${cleanDest || ''}${
+          unzipModal.deleteAfter ? ' (removed ZIP)' : ''
+        }`
+      );
+      setUnzipModal(null);
       await loadDirectory(currentPath);
     } catch (err) {
       onNotify((err as Error).message, true);
@@ -432,6 +476,19 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       return sortAsc ? cmp : -cmp;
     });
   }, [entries, filterText, sortBy, sortAsc]);
+
+  const selectedZipPaths = useMemo(
+    () =>
+      entries
+        .filter(
+          (e) =>
+            !e.isDirectory &&
+            (e.extension.toLowerCase() === '.zip' || e.name.toLowerCase().endsWith('.zip')) &&
+            selectedPaths.includes(e.path)
+        )
+        .map((e) => e.path),
+    [entries, selectedPaths]
+  );
 
   function toggleSort(col: 'name' | 'size' | 'modified') {
     if (sortBy === col) setSortAsc((prev) => !prev);
@@ -726,7 +783,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
               onChange={(e) => setExtractOnUpload(e.target.checked)}
               className="accent-blue-500"
             />
-            <span>Auto-extract ZIP</span>
+            <span>Auto-unzip ZIP</span>
           </label>
 
           <input
@@ -899,6 +956,26 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
             {selectedPaths.length} item{selectedPaths.length === 1 ? '' : 's'} selected
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            {selectedZipPaths.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setUnzipModal({
+                    zipPaths: selectedZipPaths,
+                    destDir: currentPath,
+                    deleteAfter: false,
+                  })
+                }
+                className="px-3 py-1.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-500 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <PackageOpen className="w-3.5 h-3.5" />
+                <span>
+                  {selectedZipPaths.length > 1
+                    ? `Unzip ZIPs (${selectedZipPaths.length})`
+                    : 'Unzip ZIP'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleBulkDownloadZip}
@@ -1058,6 +1135,80 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
         </form>
       )}
 
+      {unzipModal && (
+        <form
+          onSubmit={handleUnzipModalSubmit}
+          className="obsidian-panel border-emerald-500/40 rounded-xl p-3.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-medium">
+              <PackageOpen className="w-4 h-4 text-emerald-500" />
+              <span>
+                Unzip{' '}
+                {unzipModal.zipPaths.length === 1 ? (
+                  <span className="font-mono text-emerald-500">{unzipModal.zipPaths[0]}</span>
+                ) : (
+                  `${unzipModal.zipPaths.length} ZIP archives`
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUnzipModal(null)}
+              className="p-1 text-zinc-400 hover:text-zinc-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              autoFocus
+              value={unzipModal.destDir}
+              onChange={(e) => setUnzipModal({ ...unzipModal, destDir: e.target.value })}
+              placeholder="Destination folder (blank for /home/container root)"
+              className="flex-1 min-w-52 px-3 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => setUnzipModal({ ...unzipModal, destDir: currentPath })}
+              className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-900"
+            >
+              Current folder
+            </button>
+            {unzipModal.zipPaths.length === 1 && (() => {
+              const rawName = unzipModal.zipPaths[0].split('/').pop() || 'extracted';
+              const folderName = rawName.replace(/\.zip$/i, '') || 'extracted';
+              const subTarget = currentPath ? `${currentPath}/${folderName}` : folderName;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setUnzipModal({ ...unzipModal, destDir: subTarget })}
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                >
+                  /{folderName}
+                </button>
+              );
+            })()}
+            <label className="flex items-center gap-1.5 text-xs text-zinc-500 cursor-pointer px-1">
+              <input
+                type="checkbox"
+                checked={unzipModal.deleteAfter}
+                onChange={(e) => setUnzipModal({ ...unzipModal, deleteAfter: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              <span>Delete .zip after</span>
+            </label>
+            <button
+              type="submit"
+              className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white whitespace-nowrap"
+            >
+              Unzip Now
+            </button>
+          </div>
+        </form>
+      )}
+
       {showHistory && (
         <div className="obsidian-panel rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between text-xs font-semibold">
@@ -1186,7 +1337,10 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
               ) : (
                 filteredEntries.map((entry) => {
                   const checked = selectedPaths.includes(entry.path);
-                  const isZip = entry.extension === '.zip' && !entry.isDirectory;
+                  const isZip =
+                    !entry.isDirectory &&
+                    (entry.extension.toLowerCase() === '.zip' ||
+                      entry.name.toLowerCase().endsWith('.zip'));
                   return (
                     <tr
                       key={entry.path}
@@ -1231,14 +1385,30 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
                       <td className="py-2.5 px-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           {isZip && (
-                            <button
-                              type="button"
-                              onClick={() => handleExtractZip(entry)}
-                              title="Extract ZIP here"
-                              className="px-2 py-1 rounded bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-500 text-[11px] font-medium whitespace-nowrap"
-                            >
-                              Extract
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleExtractZip(entry)}
+                                title="Unzip directly into current folder"
+                                className="px-2 py-1 rounded bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-500 text-[11px] font-medium whitespace-nowrap"
+                              >
+                                Unzip
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setUnzipModal({
+                                    zipPaths: [entry.path],
+                                    destDir: currentPath,
+                                    deleteAfter: false,
+                                  })
+                                }
+                                title="Unzip to specific folder..."
+                                className="p-1 text-emerald-500 hover:text-emerald-400"
+                              >
+                                <PackageOpen className="w-3.5 h-3.5" />
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"

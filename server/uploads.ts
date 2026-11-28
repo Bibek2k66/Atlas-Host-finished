@@ -4,7 +4,7 @@ import path from 'path';
 import type { ServerRecord } from '../shared/types.ts';
 import {
   calculateDirectoryBytes,
-  extractUploadedZipFile,
+  extractUploadedZipFileAsync,
   getServerRoot,
 } from './provisioning.ts';
 import { resolveConfinedPath } from './security.ts';
@@ -261,10 +261,15 @@ export async function assembleAndFinalizeUpload(
 
       let label = meta.relativePath;
       if (meta.extract && meta.fileName.toLowerCase().endsWith('.zip')) {
-        const targetSubDir = meta.relativePath.includes('/')
-          ? path.posix.join(meta.directory, path.posix.dirname(meta.relativePath))
-          : meta.directory;
-        const ext = extractUploadedZipFile(server.id, mergedTmpPath, targetSubDir, server.diskLimitMb);
+        const relDir = path.posix.dirname(meta.relativePath);
+        const targetSubDir =
+          relDir && relDir !== '.' ? path.posix.join(meta.directory, relDir) : meta.directory;
+        const ext = await extractUploadedZipFileAsync(
+          server.id,
+          mergedTmpPath,
+          targetSubDir,
+          server.diskLimitMb
+        );
         meta.filesExtracted = ext.filesExtracted;
         label = `${meta.relativePath} (${ext.filesExtracted} extracted)`;
         try {

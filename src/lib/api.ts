@@ -433,12 +433,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  extractZip: (id: string, zipPath: string, destDir: string = '') =>
+  extractZip: (
+    id: string,
+    zipPath: string,
+    destDir: string = '',
+    deleteAfter: boolean = false
+  ) =>
     apiRequest<{ ok: boolean; filesExtracted: number; totalBytes: number; server: ServerWithMetrics }>(
       `/api/servers/${id}/files/extract`,
       {
         method: 'POST',
-        body: JSON.stringify({ zipPath, destDir }),
+        body: JSON.stringify({ zipPath, destDir, deleteAfter }),
       }
     ),
   deleteFile: (id: string, path: string) =>

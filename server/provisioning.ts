@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -638,33 +638,88 @@ export function zipEntriesToBuffer(serverId: string, relPaths: string[]): Buffer
 const LARGE_ZIP_THRESHOLD_BYTES = 128 * 1024 * 1024;
 
 const PY_SAFE_EXTRACT_SCRIPT = `
-import os, sys, zipfile
-zip_path, dest_root, max_bytes_str = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-max_bytes = int(max_bytes_str)
+import os, shutil, stat, subprocess, sys, zipfile
+
+zip_path = sys.argv[1]
+dest_root = os.path.realpath(sys.argv[2])
+max_bytes = int(sys.argv[3])
 total_bytes = 0
 files_extracted = 0
+
+def normalize_entry(raw_name):
+    norm = raw_name.replace('\\\\', '/')
+    is_dir = norm.endswith('/')
+    parts = [p for p in norm.split('/') if p and p != '.']
+    if '..' in parts:
+        raise ValueError(f'Blocked unsafe archive path: {raw_name}')
+    return parts, is_dir
+
 with zipfile.ZipFile(zip_path, 'r') as zf:
-    for info in zf.infolist():
-        name = info.filename.replace('\\\\', '/')
-        if not name or name.startswith('/') or '..' in name.split('/'):
-            raise ValueError(f'Blocked unsafe archive path: {name}')
-        target = os.path.realpath(os.path.join(dest_root, name))
-        if target != dest_root and not target.startswith(dest_root + os.sep):
-            raise ValueError(f'Path escape attempt rejected: {name}')
-        if info.is_dir() or name.endswith('/'):
-            os.makedirs(target, exist_ok=True)
+    infos = zf.infolist()
+    # Pre-validate every entry before writing anything
+    declared_total = 0
+    for info in infos:
+        parts, _ = normalize_entry(info.filename)
+        if not parts:
             continue
-        total_bytes += info.file_size
-        if total_bytes > max_bytes:
-            raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with zf.open(info, 'r') as src, open(target, 'wb') as dst:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                dst.write(chunk)
-        files_extracted += 1
+        target = os.path.realpath(os.path.join(dest_root, *parts))
+        if target != dest_root and not target.startswith(dest_root + os.sep):
+            raise ValueError(f'Path escape attempt rejected: {info.filename}')
+        mode = info.external_attr >> 16
+        if not stat.S_ISLNK(mode) and not info.is_dir():
+            declared_total += max(0, info.file_size)
+            if declared_total > max_bytes:
+                raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
+
+    try:
+        for info in infos:
+            parts, is_dir_name = normalize_entry(info.filename)
+            if not parts:
+                continue
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                continue
+            target = os.path.realpath(os.path.join(dest_root, *parts))
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise ValueError(f'Path escape attempt rejected: {info.filename}')
+            if info.is_dir() or is_dir_name:
+                if os.path.isfile(target):
+                    os.unlink(target)
+                os.makedirs(target, exist_ok=True)
+                continue
+            if os.path.isdir(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.exists(target):
+                try:
+                    os.chmod(target, 0o644)
+                except OSError:
+                    pass
+            with zf.open(info, 'r') as src, open(target, 'wb') as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
+                    dst.write(chunk)
+            files_extracted += 1
+    except NotImplementedError:
+        unzip_bin = shutil.which('unzip')
+        if not unzip_bin:
+            raise
+        proc = subprocess.run(
+            [unzip_bin, '-o', '-qq', zip_path, '-d', dest_root],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode not in (0, 1):
+            raise ValueError(proc.stderr.strip() or 'unzip failed on archive')
+        files_extracted = sum(1 for info in infos if not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16))
+        total_bytes = declared_total
+
 print(f'{files_extracted}:{total_bytes}')
 `;
 
@@ -694,26 +749,87 @@ with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=
 print(os.path.getsize(out_zip))
 `;
 
+function parseCleanPythonZipError(rawMsg: string): string {
+  const lines = String(rawMsg || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lastLine = lines[lines.length - 1] || 'ZIP extraction failed';
+  return lastLine.replace(/^(ValueError|zipfile\.BadZipFile|NotImplementedError|OSError):\s*/i, '');
+}
+
+function parseExtractCounts(stdout: string): { filesExtracted: number; totalBytes: number } {
+  const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  const last = lines[lines.length - 1] || '0:0';
+  const [filesStr, bytesStr] = last.split(':');
+  return {
+    filesExtracted: Number(filesStr) || 0,
+    totalBytes: Number(bytesStr) || 0,
+  };
+}
+
 function extractZipFileStreamed(
   zipAbsPath: string,
   destAbs: string,
   maxExtractedBytes: number
 ): { filesExtracted: number; totalBytes: number } {
-  const zipStat = fs.statSync(zipAbsPath);
-  if (zipStat.size <= LARGE_ZIP_THRESHOLD_BYTES) {
-    const zipBuf = fs.readFileSync(zipAbsPath);
-    return extractZipBuffer(zipBuf, destAbs, maxExtractedBytes);
+  try {
+    const out = execFileSync(
+      'python3',
+      ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
+      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    );
+    return parseExtractCounts(out);
+  } catch (err) {
+    const errObj = err as { code?: string; stderr?: string; message?: string };
+    if (errObj.code === 'ENOENT') {
+      const zipStat = fs.statSync(zipAbsPath);
+      if (zipStat.size <= LARGE_ZIP_THRESHOLD_BYTES) {
+        return extractZipBuffer(fs.readFileSync(zipAbsPath), destAbs, maxExtractedBytes);
+      }
+    }
+    throw new Error(parseCleanPythonZipError(errObj.stderr || errObj.message || 'ZIP extraction failed'));
   }
-  const out = execFileSync(
-    'python3',
-    ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
-    { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
-  ).trim();
-  const [filesStr, bytesStr] = out.split(':');
-  return {
-    filesExtracted: Number(filesStr) || 0,
-    totalBytes: Number(bytesStr) || 0,
-  };
+}
+
+function extractZipFileStreamedAsync(
+  zipAbsPath: string,
+  destAbs: string,
+  maxExtractedBytes: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'python3',
+      ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') {
+        try {
+          resolve(extractZipBuffer(fs.readFileSync(zipAbsPath), destAbs, maxExtractedBytes));
+        } catch (fallbackErr) {
+          reject(fallbackErr);
+        }
+        return;
+      }
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(parseExtractCounts(stdout));
+      } else {
+        reject(new Error(parseCleanPythonZipError(stderr || `ZIP extractor exited with code ${code}`)));
+      }
+    });
+  });
 }
 
 function estimateEntriesBytes(root: string, relPaths: string[]): number {
@@ -788,6 +904,26 @@ export function extractZipToServer(
   return extractZipFileStreamed(zipAbs, destAbs, remainingBytes);
 }
 
+export async function extractZipToServerAsync(
+  serverId: string,
+  zipRelPath: string,
+  destRelDir: string,
+  diskLimitMb: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  const root = getServerRoot(serverId);
+  const zipAbs = resolveConfinedPath(root, zipRelPath);
+  if (!fs.existsSync(zipAbs) || fs.statSync(zipAbs).isDirectory()) {
+    throw new Error('ZIP archive not found');
+  }
+  const destAbs = resolveConfinedPath(root, destRelDir);
+  fs.mkdirSync(destAbs, { recursive: true });
+  const remainingBytes = Math.max(
+    1024 * 1024,
+    diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
+  );
+  return extractZipFileStreamedAsync(zipAbs, destAbs, remainingBytes);
+}
+
 export function extractUploadedZipFile(
   serverId: string,
   tempZipAbsPath: string,
@@ -802,6 +938,22 @@ export function extractUploadedZipFile(
     diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
   );
   return extractZipFileStreamed(tempZipAbsPath, destAbs, remainingBytes);
+}
+
+export async function extractUploadedZipFileAsync(
+  serverId: string,
+  tempZipAbsPath: string,
+  destRelDir: string,
+  diskLimitMb: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  const root = getServerRoot(serverId);
+  const destAbs = resolveConfinedPath(root, destRelDir);
+  fs.mkdirSync(destAbs, { recursive: true });
+  const remainingBytes = Math.max(
+    1024 * 1024,
+    diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
+  );
+  return extractZipFileStreamedAsync(tempZipAbsPath, destAbs, remainingBytes);
 }
 
 export function extractUploadedZipBuffer(

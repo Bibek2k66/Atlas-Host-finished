@@ -186,17 +186,38 @@ export function extractZipBuffer(
     const commentLen = zipBuffer.readUInt16LE(cursor + 32);
     const localOffset = zipBuffer.readUInt32LE(cursor + 42);
 
-    const entryName = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+    const rawEntryName = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
     cursor += 46 + nameLen + extraLen + commentLen;
 
-    if (entryName.endsWith('/')) {
-      const dirTarget = resolveConfinedPath(destRoot, entryName);
+    const normalizedRaw = rawEntryName.replace(/\\/g, '/');
+    const isDirEntry = normalizedRaw.endsWith('/');
+    const parts = normalizedRaw
+      .split('/')
+      .filter((seg) => seg && seg !== '.');
+    if (parts.some((seg) => seg === '..')) {
+      throw new Error(`Blocked unsafe archive path: ${rawEntryName}`);
+    }
+    if (parts.length === 0) {
+      continue;
+    }
+    const safeRel = parts.join('/');
+
+    if (isDirEntry) {
+      const dirTarget = resolveConfinedPath(destRoot, safeRel);
       fs.mkdirSync(dirTarget, { recursive: true });
       continue;
     }
 
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localOffset === 0xffffffff
+    ) {
+      throw new Error('ZIP64 archives require streaming extraction');
+    }
+
     if (zipBuffer.readUInt32LE(localOffset) !== 0x04034b50) {
-      throw new Error(`Invalid local header for ${entryName}`);
+      throw new Error(`Invalid local header for ${safeRel}`);
     }
     const localNameLen = zipBuffer.readUInt16LE(localOffset + 26);
     const localExtraLen = zipBuffer.readUInt16LE(localOffset + 28);
@@ -209,7 +230,7 @@ export function extractZipBuffer(
     } else if (method === 8) {
       fileData = zlib.inflateRawSync(compressedData);
     } else {
-      throw new Error(`Unsupported ZIP compression method (${method}) for ${entryName}`);
+      throw new Error(`Unsupported ZIP compression method (${method}) for ${safeRel}`);
     }
 
     totalBytes += fileData.length || uncompressedSize;
@@ -217,8 +238,11 @@ export function extractZipBuffer(
       throw new Error('ZIP extraction aborted: exceeds safety size limit');
     }
 
-    const outPath = resolveConfinedPath(destRoot, entryName);
+    const outPath = resolveConfinedPath(destRoot, safeRel);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    if (fs.existsSync(outPath) && fs.statSync(outPath).isDirectory()) {
+      continue;
+    }
     fs.writeFileSync(outPath, fileData);
     filesExtracted += 1;
   }
