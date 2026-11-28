@@ -1,0 +1,6 @@
+{
+  "name": "AetherNode",
+  "description": "Free 24/7 Minecraft server hosting panel with Paper, Spigot, and Forge support, custom plugins, playit.gg tunneling, 6-hour hibernation, and Local Node telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

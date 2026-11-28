@@ -1,0 +1,272 @@
+import crypto from 'crypto';
+import type { Request } from 'express';
+import path from 'path';
+import type { PermissionKey, RoleDefinition, UserRole } from '../shared/types.ts';
+
+// Session signing secret: uses env var if provided, otherwise secure per-boot random secret in memory
+const SESSION_SECRET =
+  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+export interface SessionPayload {
+  userId: string;
+  sessionId?: string;
+  role: UserRole;
+  exp: number;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    const derivedBuf = crypto.scryptSync(password, salt, 64);
+    if (keyBuf.length !== derivedBuf.length) return false;
+    return crypto.timingSafeEqual(keyBuf, derivedBuf);
+  } catch {
+    return false;
+  }
+}
+
+export function signSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
+  const fullPayload: SessionPayload = {
+    ...payload,
+    exp: Date.now() + TOKEN_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(token: string | undefined | null): SessionPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    if (!decoded.userId || !decoded.role || typeof decoded.exp !== 'number') return null;
+    if (Date.now() > decoded.exp) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function extractBearerToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (!auth || typeof auth !== 'string') return null;
+  if (auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return null;
+}
+
+export function normalizeIp(rawIp: string | undefined | null): string {
+  if (!rawIp) return '127.0.0.1';
+  let ip = rawIp.split(',')[0]?.trim() || '127.0.0.1';
+  if (ip.startsWith('::ffff:')) {
+    ip = ip.slice(7);
+  }
+  if (ip === '::1') {
+    ip = '127.0.0.1';
+  }
+  return ip;
+}
+
+export function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return normalizeIp(xff);
+  }
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    return normalizeIp(cfIp);
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return normalizeIp(realIp);
+  }
+  return normalizeIp(req.ip || req.socket?.remoteAddress);
+}
+
+/**
+ * Strictly confines any relative user-supplied path inside baseDir.
+ * Throws an error if the normalized path escapes baseDir.
+ */
+export function resolveConfinedPath(baseDir: string, relativePath: string = ''): string {
+  const resolvedBase = path.resolve(baseDir);
+  const cleaned = String(relativePath || '').replace(/^\/+/, '');
+  const resolvedTarget = path.resolve(resolvedBase, cleaned);
+
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    throw new Error('Access denied: path escapes server workspace boundary');
+  }
+  return resolvedTarget;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6238 TOTP Two-Factor Authentication (Pure Node.js crypto)
+// ---------------------------------------------------------------------------
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function base32Encode(buf: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return output;
+}
+
+export function base32Decode(str: string): Buffer {
+  const cleaned = str.toUpperCase().replace(/=+$/, '').replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function generateTotpSecret(): string {
+  return base32Encode(crypto.randomBytes(20));
+}
+
+export function buildTotpUri(username: string, issuer: string, secret: string): string {
+  const cleanIssuer = encodeURIComponent(issuer || 'ATLAS HOST');
+  const cleanUser = encodeURIComponent(username);
+  return `otpauth://totp/${cleanIssuer}:${cleanUser}?secret=${secret}&issuer=${cleanIssuer}&algorithm=SHA1&digits=6&period=30`;
+}
+
+export function computeTotpCode(secret: string, timeStepOffset: number = 0): string {
+  const key = base32Decode(secret);
+  const counter = Math.floor(Date.now() / 1000 / 30) + timeStepOffset;
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotpCode(secret: string, code: string): boolean {
+  const clean = String(code || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean)) return false;
+  for (const offset of [-1, 0, 1]) {
+    const expected = computeTotpCode(secret, offset);
+    if (crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(expected))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// API Tokens & Rate Limiting
+// ---------------------------------------------------------------------------
+export function generateApiToken(): { rawToken: string; prefix: string; tokenHash: string } {
+  const raw = `atlas_${crypto.randomBytes(24).toString('hex')}`;
+  const prefix = raw.slice(0, 14);
+  const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+  return { rawToken: raw, prefix, tokenHash };
+}
+
+export function hashApiToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function checkRateLimit(
+  key: string,
+  maxRequests: number = 120,
+  windowMs: number = 60_000
+): { allowed: boolean; remaining: number; resetAt: number } {
+  const now = Date.now();
+  const existing = rateBuckets.get(key);
+  if (!existing || now > existing.resetAt) {
+    const bucket = { count: 1, resetAt: now + windowMs };
+    rateBuckets.set(key, bucket);
+    return { allowed: true, remaining: Math.max(0, maxRequests - 1), resetAt: bucket.resetAt };
+  }
+  existing.count += 1;
+  if (existing.count > maxRequests) {
+    return { allowed: false, remaining: 0, resetAt: existing.resetAt };
+  }
+  return {
+    allowed: true,
+    remaining: Math.max(0, maxRequests - existing.count),
+    resetAt: existing.resetAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// RBAC Helpers
+// ---------------------------------------------------------------------------
+export function isAdminRole(role: UserRole): boolean {
+  return role === 'super_admin' || role === 'admin';
+}
+
+export function isStaffRole(role: UserRole): boolean {
+  return (
+    role === 'super_admin' ||
+    role === 'admin' ||
+    role === 'support' ||
+    role === 'moderator' ||
+    role === 'readonly_staff'
+  );
+}
+
+export function hasPermission(
+  role: UserRole,
+  customRoleId: string | undefined,
+  roles: RoleDefinition[],
+  permission: PermissionKey
+): boolean {
+  if (role === 'super_admin' || role === 'admin') return true;
+  if (role === 'user') return false;
+  const def = roles.find((r) => r.id === (customRoleId || role));
+  if (!def) return false;
+  return def.permissions.includes(permission);
+}

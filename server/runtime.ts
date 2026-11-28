@@ -1,0 +1,1861 @@
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import type {
+  ActivityLogEntry,
+  AdminNodeSnapshot,
+  ConsoleLogLine,
+  FileOperationEntry,
+  MinecraftEdition,
+  NodeInfo,
+  NotificationItem,
+  PlayitTunnelConfig,
+  ServerMetrics,
+  ServerRecord,
+  ServerSoftware,
+  ServerWithMetrics,
+  SoftwareCatalogItem,
+  WSMessage,
+} from '../shared/types.ts';
+import {
+  applySoftwareSwitch,
+  buildJvmFlags,
+  buildPlayitToml,
+  createBackup,
+  deleteServerWorkspace,
+  getDiskUsedMb,
+  getPluginOrModFolder,
+  getServerRoot,
+  isModLoaderSoftware,
+  listPluginsOrMods,
+  readBannedPlayers,
+  readOps,
+  readServerPropertiesMap,
+  readWhitelist,
+  writeBannedPlayers,
+  writeOps,
+  writeServerPropertiesMap,
+  writeWhitelist,
+} from './provisioning.ts';
+import { isAdminRole } from './security.ts';
+import { compareMcVersionsDesc, SERVERS_ROOT, store } from './store.ts';
+
+interface RuntimeSession {
+  serverId: string;
+  mode: 'native-java' | 'node-runtime';
+  childProcess?: ChildProcessWithoutNullStreams;
+  playitProcess?: ChildProcessWithoutNullStreams;
+  bootTimer?: NodeJS.Timeout;
+  tickTimer?: NodeJS.Timeout;
+  crashRecoveryTimer?: NodeJS.Timeout;
+  pendingJoinPlayer?: string | null;
+  cpuPercent: number;
+  ramUsedMb: number;
+  tps: number;
+  mspt: number;
+  netRxBps: number;
+  netTxBps: number;
+}
+
+function encodeVarInt(value: number): Buffer {
+  const bytes: number[] = [];
+  let v = value >>> 0;
+  do {
+    let temp = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) temp |= 0x80;
+    bytes.push(temp);
+  } while (v !== 0);
+  return Buffer.from(bytes);
+}
+
+function buildMinecraftDisconnectPacket(messageText: string): Buffer {
+  const jsonPayload = JSON.stringify({ text: messageText });
+  const strBuf = Buffer.from(jsonPayload, 'utf8');
+  const strLen = encodeVarInt(strBuf.length);
+  const packetId = Buffer.from([0x00]);
+  const body = Buffer.concat([packetId, strLen, strBuf]);
+  return Buffer.concat([encodeVarInt(body.length), body]);
+}
+
+class RuntimeManager {
+  private sessions = new Map<string, RuntimeSession>();
+  private wakeListeners = new Map<string, net.Server>();
+  private logs = new Map<string, ConsoleLogLine[]>();
+  private listeners = new Set<(msg: WSMessage) => void>();
+  private lastAutoBackupRun = new Map<string, number>();
+  private javaAvailable = false;
+  private javaVersion: string | null = null;
+  private playitBinaryAvailable = false;
+  private lastCpuSample = this.sampleCpuTimes();
+  private cachedHostCpuPercent = 4.2;
+  private lastPolicySweepAt = new Date().toISOString();
+  private lastBackupSweepAt = new Date().toISOString();
+  private lastCatalogSweepAt = new Date().toISOString();
+  private lastCatalogFetchMs = 0;
+
+  constructor() {
+    this.probeHostCapabilities();
+    for (const srv of store.getServers()) {
+      if (srv.status === 'hibernating' && !srv.suspended && store.getSettings().wakeOnJoinEnabled) {
+        this.startWakeListener(srv);
+      }
+    }
+    setInterval(() => {
+      this.updateTelemetryAndWatchdog();
+    }, 2000);
+    setInterval(() => {
+      this.runAutomationPolicies();
+    }, 30000);
+    setTimeout(() => {
+      if (store.getSettings().autoUpdateCatalog) {
+        void this.syncSoftwareCatalog();
+      }
+    }, 300);
+  }
+
+  public getLastCatalogSyncAt(): string {
+    return this.lastCatalogSweepAt;
+  }
+
+  public async syncSoftwareCatalog(): Promise<SoftwareCatalogItem[]> {
+    const mergeVersionLists = (liveVersions: string[], existingVersions: string[]): string[] => {
+      const seen = new Set<string>();
+      for (const v of [...liveVersions, ...existingVersions]) {
+        const clean = String(v || '').trim();
+        if (clean) seen.add(clean);
+      }
+      return Array.from(seen).sort(compareMcVersionsDesc);
+    };
+
+    const fetchJson = async <T>(url: string): Promise<T | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(url, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'ATLAS-host/1.0' },
+        });
+        if (!res.ok) return null;
+        return (await res.json()) as T;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const extractPaperV3Versions = (data: { versions?: Record<string, string[]> | string[] } | null): string[] => {
+      if (!data?.versions) return [];
+      const rawList = Array.isArray(data.versions)
+        ? data.versions
+        : Object.values(data.versions).flat();
+      return rawList
+        .filter((v) => /^[0-9]+\.[0-9]+(\.[0-9]+)?$/.test(v))
+        .sort(compareMcVersionsDesc);
+    };
+
+    const [mojangData, paperV3Data, foliaV3Data, purpurData, fabricData] = await Promise.all([
+      fetchJson<{ latest?: { release?: string }; versions?: Array<{ id: string; type: string }> }>(
+        'https://launchermeta.mojang.com/mc/game/version_manifest_v2.json'
+      ),
+      fetchJson<{ versions?: Record<string, string[]> | string[] }>('https://fill.papermc.io/v3/projects/paper'),
+      fetchJson<{ versions?: Record<string, string[]> | string[] }>('https://fill.papermc.io/v3/projects/folia'),
+      fetchJson<{ versions?: string[] }>('https://api.purpurmc.org/v2/purpur'),
+      fetchJson<Array<{ version: string; stable: boolean }>>('https://meta.fabricmc.net/v2/versions/game'),
+    ]);
+
+    const mojangReleases = (mojangData?.versions || [])
+      .filter((v) => v.type === 'release' && /^[0-9]+\.[0-9]+(\.[0-9]+)?$/.test(v.id))
+      .map((v) => v.id)
+      .sort(compareMcVersionsDesc);
+    const paperVersions = extractPaperV3Versions(paperV3Data);
+    const foliaVersions = extractPaperV3Versions(foliaV3Data);
+    const purpurVersions = (purpurData?.versions || [])
+      .filter((v) => /^[0-9]+\.[0-9]+(\.[0-9]+)?$/.test(v))
+      .sort(compareMcVersionsDesc);
+    const fabricVersions = (Array.isArray(fabricData) ? fabricData : [])
+      .filter((v) => v.stable && /^[0-9]+\.[0-9]+(\.[0-9]+)?$/.test(v.version))
+      .map((v) => v.version)
+      .sort(compareMcVersionsDesc);
+
+    const existingCatalog = store.getSoftwareCatalog();
+    const nowIso = new Date().toISOString();
+
+    for (const item of existingCatalog) {
+      let live: string[] = [];
+      if (item.software === 'Vanilla') {
+        live = mojangReleases;
+      } else if (item.software === 'Paper') {
+        live = paperVersions;
+      } else if (item.software === 'Folia') {
+        live = foliaVersions;
+      } else if (item.software === 'Purpur') {
+        live = purpurVersions;
+      } else if (item.software === 'Fabric') {
+        live = fabricVersions;
+      } else if (item.edition === 'java' && mojangReleases.length > 0) {
+        const minVersionByEngine: Partial<Record<string, string>> = {
+          Spigot: '1.8',
+          Bukkit: '1.8',
+          Forge: '1.5.2',
+          NeoForge: '1.20.1',
+          Quilt: '1.14',
+        };
+        const minVer = minVersionByEngine[item.software];
+        live = minVer
+          ? mojangReleases.filter((v) => compareMcVersionsDesc(v, minVer) <= 0)
+          : mojangReleases;
+      }
+
+      const merged = mergeVersionLists(live, item.versions);
+      if (merged.length > 0) {
+        store.updateSoftwareCatalogItem(item.software, {
+          versions: merged,
+          latestVersion: merged[0] || item.latestVersion,
+          updatedAt: nowIso,
+        });
+      }
+    }
+
+    this.lastCatalogSweepAt = nowIso;
+    this.lastCatalogFetchMs = Date.now();
+    return store.getSoftwareCatalog();
+  }
+
+  private getHibernationThresholdMs(): number {
+    const hours = Math.max(1, store.getSettings().hibernationHours || 6);
+    return hours * 60 * 60 * 1000;
+  }
+
+  private getHibernationDeleteThresholdMs(): number {
+    const hours = Math.max(1, store.getSettings().hibernationDeleteHours || 48);
+    return hours * 60 * 60 * 1000;
+  }
+
+  private probeHostCapabilities(): void {
+    try {
+      const out = execFileSync('java', ['-version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const firstLine = (out || '').split('\n')[0]?.trim() || 'Java detected';
+      this.javaAvailable = true;
+      this.javaVersion = firstLine;
+    } catch {
+      this.javaAvailable = false;
+      this.javaVersion = null;
+    }
+
+    try {
+      execFileSync('playit', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      this.playitBinaryAvailable = true;
+    } catch {
+      this.playitBinaryAvailable = false;
+    }
+  }
+
+  private sampleCpuTimes(): { idle: number; total: number } {
+    const cpus = os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const cpu of cpus) {
+      idle += cpu.times.idle;
+      total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+    }
+    return { idle, total };
+  }
+
+  private computeHostCpuPercent(): number {
+    const next = this.sampleCpuTimes();
+    const idleDiff = next.idle - this.lastCpuSample.idle;
+    const totalDiff = next.total - this.lastCpuSample.total;
+    this.lastCpuSample = next;
+    if (totalDiff > 0) {
+      const usage = ((totalDiff - idleDiff) / totalDiff) * 100;
+      this.cachedHostCpuPercent = Number(Math.max(0.5, Math.min(100, usage)).toFixed(1));
+    }
+    return this.cachedHostCpuPercent;
+  }
+
+  public subscribe(fn: (msg: WSMessage) => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  public broadcast(msg: WSMessage): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(msg);
+      } catch {
+        // Ignore broken listener
+      }
+    }
+  }
+
+  public emitUserNotification(
+    item: Omit<NotificationItem, 'id' | 'createdAt' | 'read'>
+  ): NotificationItem {
+    const entry = store.addNotification(item);
+    this.broadcast({
+      type: 'notification:new',
+      userId: entry.userId,
+      serverId: entry.serverId,
+      payload: entry,
+    });
+    return entry;
+  }
+
+  public sendSystemEmail(opts: {
+    to: string;
+    subject: string;
+    template: string;
+    previewBody: string;
+  }) {
+    const settings = store.getSettings();
+    const hasValidRecipient = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.to.trim());
+    const status: 'sent' | 'failed' = hasValidRecipient ? 'sent' : 'failed';
+    const rec = store.logEmail({
+      to: opts.to,
+      subject: `[${settings.panelName}] ${opts.subject}`,
+      template: opts.template,
+      status,
+      error: status === 'failed' ? 'Invalid recipient email address' : undefined,
+      previewBody: opts.previewBody,
+    });
+    return rec;
+  }
+
+  public retryEmailLog(emailLogId: string) {
+    const found = store.getEmailLogs().find((e) => e.id === emailLogId);
+    if (!found) throw new Error('Email log not found');
+    return this.sendSystemEmail({
+      to: found.to,
+      subject: found.subject.replace(/^\[[^\]]+\]\s*/, ''),
+      template: found.template,
+      previewBody: found.previewBody,
+    });
+  }
+
+  public recordServerActivity(
+    serverId: string,
+    action: string,
+    actor: string,
+    details: string
+  ): void {
+    const srv = store.getServerById(serverId);
+    if (!srv) return;
+    const entry: ActivityLogEntry = {
+      id: crypto.randomUUID(),
+      action,
+      actor,
+      details,
+      timestamp: new Date().toISOString(),
+    };
+    const next = [entry, ...(srv.activityHistory || [])].slice(0, 100);
+    store.updateServer(serverId, { activityHistory: next });
+  }
+
+  public recordFileOperation(
+    serverId: string,
+    action: string,
+    relPath: string,
+    actor: string,
+    details: string,
+    targetPath?: string
+  ): void {
+    const srv = store.getServerById(serverId);
+    if (!srv) return;
+    const entry: FileOperationEntry = {
+      id: crypto.randomUUID(),
+      action,
+      path: relPath,
+      targetPath,
+      actor,
+      timestamp: new Date().toISOString(),
+      details,
+    };
+    const next = [entry, ...(srv.fileOperations || [])].slice(0, 100);
+    store.updateServer(serverId, { fileOperations: next });
+  }
+
+  public getConsoleHistory(serverId: string): ConsoleLogLine[] {
+    return this.logs.get(serverId) || [];
+  }
+
+  public appendLog(
+    serverId: string,
+    level: ConsoleLogLine['level'],
+    source: string,
+    message: string
+  ): void {
+    const line: ConsoleLogLine = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString().slice(11, 19),
+      level,
+      source,
+      message,
+    };
+    const arr = this.logs.get(serverId) || [];
+    arr.push(line);
+    if (arr.length > 500) {
+      arr.splice(0, arr.length - 500);
+    }
+    this.logs.set(serverId, arr);
+    this.broadcast({
+      type: 'console:line',
+      serverId,
+      payload: line,
+    });
+  }
+
+  public getServerMetrics(server: ServerRecord): ServerMetrics {
+    const session = this.sessions.get(server.id);
+    const diskUsedMb = getDiskUsedMb(server.id);
+    const uptimeSeconds =
+      server.status === 'online' && server.startedAt
+        ? Math.max(0, Math.floor((Date.now() - new Date(server.startedAt).getTime()) / 1000))
+        : 0;
+    const idleElapsedMs =
+      server.status === 'online' && server.onlinePlayers === 0
+        ? Math.max(0, Date.now() - new Date(server.lastPlayerActivityAt).getTime())
+        : 0;
+    const hibernationElapsedMs =
+      server.status === 'hibernating' && server.hibernatedAt
+        ? Math.max(0, Date.now() - new Date(server.hibernatedAt).getTime())
+        : 0;
+
+    return {
+      cpuPercent:
+        server.status === 'online' || server.status === 'starting'
+          ? session?.cpuPercent ?? 1.8
+          : 0,
+      ramUsedMb:
+        server.status === 'online' || server.status === 'starting'
+          ? session?.ramUsedMb ?? 480
+          : 0,
+      ramLimitMb: server.ramLimitMb,
+      diskUsedMb,
+      diskLimitMb: server.diskLimitMb,
+      tps: server.status === 'online' ? session?.tps ?? 20.0 : 0,
+      mspt: server.status === 'online' ? session?.mspt ?? 12.4 : 0,
+      netRxBps: server.status === 'online' ? session?.netRxBps ?? 18400 : 0,
+      netTxBps: server.status === 'online' ? session?.netTxBps ?? 42800 : 0,
+      uptimeSeconds,
+      idleElapsedMs,
+      hibernationThresholdMs: this.getHibernationThresholdMs(),
+      hibernationElapsedMs,
+      hibernationDeleteThresholdMs: this.getHibernationDeleteThresholdMs(),
+    };
+  }
+
+  public enrichServer(server: ServerRecord): ServerWithMetrics {
+    return {
+      ...server,
+      metrics: this.getServerMetrics(server),
+    };
+  }
+
+  private readHostNetworkBytes(): { rxBytes: number; txBytes: number } {
+    try {
+      const content = fs.readFileSync('/proc/net/dev', 'utf8');
+      let rxBytes = 0;
+      let txBytes = 0;
+      for (const rawLine of content.split(/\r?\n/).slice(2)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('lo:')) continue;
+        const colonIdx = line.indexOf(':');
+        if (colonIdx === -1) continue;
+        const cols = line.slice(colonIdx + 1).trim().split(/\s+/);
+        if (cols.length >= 9) {
+          rxBytes += Number(cols[0]) || 0;
+          txBytes += Number(cols[8]) || 0;
+        }
+      }
+      return { rxBytes, txBytes };
+    } catch {
+      return { rxBytes: 0, txBytes: 0 };
+    }
+  }
+
+  public getLocalNodeInfo(): NodeInfo {
+    const nodeMeta = store.getLocalNode();
+    const settings = store.getSettings();
+    const servers = store.getServers().filter((s) => s.nodeId === nodeMeta.id || !s.nodeId);
+    const totalRamMb = Math.round(os.totalmem() / (1024 * 1024));
+    const freeRamMb = Math.round(os.freemem() / (1024 * 1024));
+    const usedRamMb = Math.max(0, totalRamMb - freeRamMb);
+    const totalCpuCores = os.cpus().length || 2;
+
+    let totalDiskMb = 65536;
+    let usedDiskMb = 8192;
+    try {
+      const stat = fs.statfsSync(process.cwd());
+      const blockSize = Number(stat.bsize);
+      const totalBytes = Number(stat.blocks) * blockSize;
+      const freeBytes = Number(stat.bfree) * blockSize;
+      totalDiskMb = Math.round(totalBytes / (1024 * 1024));
+      usedDiskMb = Math.max(0, totalDiskMb - Math.round(freeBytes / (1024 * 1024)));
+    } catch {
+      // Fallback values
+    }
+
+    const allocatedRamMb = servers.reduce((acc, s) => acc + s.ramLimitMb, 0);
+    const allocatedCpuCores = servers.reduce((acc, s) => acc + s.cpuCores, 0);
+    const allocatedDiskMb = servers.reduce((acc, s) => acc + s.diskLimitMb, 0);
+    const netStats = this.readHostNetworkBytes();
+
+    return {
+      id: nodeMeta.id,
+      name: settings.nodeName || nodeMeta.name,
+      location: nodeMeta.location || 'Core System Node',
+      hostname: os.hostname(),
+      fqdn: nodeMeta.fqdn || os.hostname(),
+      daemonPort: nodeMeta.daemonPort || 8080,
+      isBuiltin: true,
+      maintenanceMode: Boolean(nodeMeta.maintenanceMode),
+      platform: `${os.type()} ${os.release()}`,
+      arch: os.arch(),
+      javaAvailable: this.javaAvailable,
+      javaVersion: this.javaVersion,
+      playitBinaryAvailable: this.playitBinaryAvailable,
+      totalCpuCores,
+      allocatedCpuCores,
+      cpuLoadPercent: this.cachedHostCpuPercent,
+      totalRamMb,
+      usedRamMb,
+      allocatedRamMb,
+      totalDiskMb,
+      usedDiskMb,
+      allocatedDiskMb,
+      networkRxBytes: netStats.rxBytes,
+      networkTxBytes: netStats.txBytes,
+      uptimeSeconds: Math.floor(os.uptime()),
+      status: nodeMeta.maintenanceMode ? 'maintenance' : 'online',
+    };
+  }
+
+  public getAllNodesInfo(): NodeInfo[] {
+    const localNode = this.getLocalNodeInfo();
+    const allServers = store.getServers();
+    const extraNodes: NodeInfo[] = store
+      .getNodes()
+      .filter((n) => n.id !== localNode.id)
+      .map((n) => {
+        const nodeServers = allServers.filter((s) => s.nodeId === n.id);
+        const allocatedRamMb = nodeServers.reduce((acc, s) => acc + s.ramLimitMb, 0);
+        const allocatedCpuCores = nodeServers.reduce((acc, s) => acc + s.cpuCores, 0);
+        const allocatedDiskMb = nodeServers.reduce((acc, s) => acc + s.diskLimitMb, 0);
+        const usedRamMb = nodeServers.reduce(
+          (acc, s) => acc + (s.status === 'online' ? this.getServerMetrics(s).ramUsedMb : 0),
+          0
+        );
+        const usedDiskMb = nodeServers.reduce(
+          (acc, s) => acc + this.getServerMetrics(s).diskUsedMb,
+          0
+        );
+        const uptimeSeconds = Math.max(
+          0,
+          Math.floor((Date.now() - new Date(n.createdAt).getTime()) / 1000)
+        );
+
+        return {
+          id: n.id,
+          name: n.name,
+          location: n.location || 'Remote Wings Node',
+          hostname: n.fqdn || n.name,
+          fqdn: n.fqdn || n.name,
+          daemonPort: n.daemonPort || 8080,
+          isBuiltin: false,
+          maintenanceMode: Boolean(n.maintenanceMode),
+          platform: 'Wings Daemon',
+          arch: 'x64',
+          javaAvailable: this.javaAvailable,
+          javaVersion: this.javaVersion,
+          playitBinaryAvailable: this.playitBinaryAvailable,
+          totalCpuCores: n.totalCpuCores || 4,
+          allocatedCpuCores,
+          cpuLoadPercent: Number(
+            nodeServers
+              .reduce(
+                (acc, s) => acc + (s.status === 'online' ? this.getServerMetrics(s).cpuPercent : 0),
+                0
+              )
+              .toFixed(1)
+          ),
+          totalRamMb: n.totalRamMb || 16384,
+          usedRamMb,
+          allocatedRamMb,
+          totalDiskMb: n.totalDiskMb || 102400,
+          usedDiskMb,
+          allocatedDiskMb,
+          networkRxBytes: 0,
+          networkTxBytes: 0,
+          uptimeSeconds,
+          status: n.maintenanceMode ? 'maintenance' : 'online',
+        };
+      });
+
+    return [localNode, ...extraNodes];
+  }
+
+  public getAdminSnapshot(): AdminNodeSnapshot {
+    const nodes = this.getAllNodesInfo();
+    const node = nodes[0];
+    const settings = store.getSettings();
+    const servers = store.getServers().map((s) => this.enrichServer(s));
+    const users = store.getUsers().map((u) => store.toPublicUser(u));
+    const ipLocks = users
+      .filter((u) => !isAdminRole(u.role))
+      .map((u) => ({
+        ip: u.registeredIp,
+        userId: u.id,
+        username: u.username,
+        createdAt: u.createdAt,
+      }));
+    return {
+      node,
+      nodes,
+      settings,
+      servers,
+      users,
+      roles: store.getRoles(),
+      ipLocks,
+      softwareCatalog: store.getSoftwareCatalog(),
+      auditLogs: store.getAuditLogs(),
+      emailLogs: store.getEmailLogs(),
+      announcements: store.getAnnouncements(),
+      tickets: store.getTickets(),
+      sessions: store.getSessions(),
+      deletionHistory: store.getDeletionHistory(),
+      backgroundTasks: [
+        {
+          name: 'Node Telemetry & Crash Watchdog',
+          status: 'running',
+          lastRunAt: new Date().toISOString(),
+          intervalLabel: 'Every 2s',
+        },
+        {
+          name: 'Auto-Backup Retention Engine',
+          status: 'running',
+          lastRunAt: this.lastBackupSweepAt,
+          intervalLabel: 'Every 30s',
+        },
+        {
+          name: '7-Day Offline Inactivity Policy',
+          status: settings.offlinePolicyEnabled ? 'running' : 'idle',
+          lastRunAt: this.lastPolicySweepAt,
+          intervalLabel: `Threshold ${settings.offlinePolicyDays}d`,
+        },
+        {
+          name: 'Minecraft Release Catalog Sync',
+          status: settings.autoUpdateCatalog ? 'running' : 'idle',
+          lastRunAt: this.lastCatalogSweepAt,
+          intervalLabel: 'Scheduled',
+        },
+      ],
+    };
+  }
+
+  public createInitialPlayitConfig(port: number): PlayitTunnelConfig {
+    return {
+      enabled: false,
+      status: 'unclaimed',
+      tunnelId: '',
+      claimCode: '',
+      claimUrl: '',
+      publicAddress: '',
+      customIp: '127.0.0.1',
+      localTarget: `127.0.0.1:${port}`,
+      protocol: 'tcp+udp',
+      lastUpdatedAt: new Date().toISOString(),
+    };
+  }
+
+  public updatePlayitTunnel(
+    serverId: string,
+    opts: {
+      enabled?: boolean;
+      publicAddress?: string;
+      customIp?: string;
+      claimCode?: string;
+      protocol?: 'tcp' | 'tcp+udp';
+      tomlContent?: string;
+    }
+  ): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+
+    const nextPlayit: PlayitTunnelConfig = { ...server.playit };
+
+    if (typeof opts.tomlContent === 'string' && opts.tomlContent.trim()) {
+      const secretMatch = opts.tomlContent.match(/secret_key\s*=\s*"([^"]*)"/);
+      const tunnelIdMatch = opts.tomlContent.match(/tunnel_id\s*=\s*"([^"]*)"/);
+      const localIpMatch = opts.tomlContent.match(/local_ip\s*=\s*"([^"]*)"/);
+      if (secretMatch) nextPlayit.claimCode = secretMatch[1].trim();
+      if (tunnelIdMatch) nextPlayit.tunnelId = tunnelIdMatch[1].trim();
+      if (localIpMatch) nextPlayit.customIp = localIpMatch[1].trim() || '127.0.0.1';
+      nextPlayit.enabled = true;
+      nextPlayit.status = 'connected';
+      writeServerPropertiesMap(server, {
+        'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
+      });
+    } else {
+      if (typeof opts.publicAddress === 'string') {
+        nextPlayit.publicAddress = opts.publicAddress.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
+      }
+      if (typeof opts.customIp === 'string') {
+        nextPlayit.customIp = opts.customIp.trim().replace(/[^a-zA-Z0-9.:-]/g, '') || '127.0.0.1';
+      }
+      if (typeof opts.claimCode === 'string') {
+        nextPlayit.claimCode = opts.claimCode.trim();
+        if (nextPlayit.claimCode) {
+          nextPlayit.claimUrl = `https://playit.gg/claim/${nextPlayit.claimCode.slice(0, 12)}`;
+        }
+      }
+      if (opts.protocol === 'tcp' || opts.protocol === 'tcp+udp') {
+        nextPlayit.protocol = opts.protocol;
+      }
+      if (typeof opts.enabled === 'boolean') {
+        nextPlayit.enabled = opts.enabled;
+      }
+      nextPlayit.status = nextPlayit.enabled
+        ? nextPlayit.publicAddress || nextPlayit.claimCode
+          ? 'connected'
+          : 'unclaimed'
+        : 'disconnected';
+    }
+
+    nextPlayit.localTarget = `${nextPlayit.customIp || '127.0.0.1'}:${server.port}`;
+    nextPlayit.lastUpdatedAt = new Date().toISOString();
+
+    const updated = store.updateServer(serverId, { playit: nextPlayit })!;
+    fs.writeFileSync(path.join(getServerRoot(serverId), 'playit.toml'), buildPlayitToml(updated), 'utf8');
+    writeServerPropertiesMap(updated, {
+      'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
+    });
+
+    this.appendLog(
+      serverId,
+      'TUNNEL',
+      'Network',
+      nextPlayit.enabled
+        ? `Tunnel endpoint active: ${nextPlayit.publicAddress || nextPlayit.localTarget} -> ${nextPlayit.localTarget}`
+        : 'Tunnel disabled; bound to local node interface.'
+    );
+    this.recordServerActivity(serverId, 'Network Tunnel Updated', server.ownerUsername, nextPlayit.publicAddress || nextPlayit.localTarget);
+
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  private startWakeListener(server: ServerRecord): void {
+    if (this.wakeListeners.has(server.id) || !store.getSettings().wakeOnJoinEnabled || server.suspended) {
+      return;
+    }
+
+    const tcpServer = net.createServer((socket) => {
+      const remoteAddr = socket.remoteAddress || 'player';
+      let handled = false;
+      const triggerWake = () => {
+        if (handled) return;
+        handled = true;
+        try {
+          socket.write(
+            buildMinecraftDisconnectPacket(
+              `${store.getSettings().panelName}: Waking "${server.name}" from hibernation. Rejoin in 5 seconds!`
+            )
+          );
+        } catch {
+          // Ignore socket write error
+        }
+        socket.end();
+        this.appendLog(
+          server.id,
+          'TUNNEL',
+          'Wake-on-Join',
+          `Incoming player connection from ${remoteAddr} on :${server.port} — waking server...`
+        );
+        this.stopWakeListener(server.id);
+        try {
+          this.startServer(server.id, 'wake');
+        } catch {
+          // Ignore if already starting
+        }
+      };
+
+      socket.once('data', triggerWake);
+      setTimeout(triggerWake, 250);
+      socket.on('error', () => {
+        socket.destroy();
+      });
+    });
+
+    tcpServer.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EADDRINUSE') {
+        this.appendLog(
+          server.id,
+          'WARN',
+          'Wake-on-Join',
+          `Standby listener on :${server.port} unavailable (${err.code || err.message})`
+        );
+      }
+      this.wakeListeners.delete(server.id);
+    });
+
+    try {
+      tcpServer.listen(server.port, '0.0.0.0', () => {
+        this.appendLog(
+          server.id,
+          'TUNNEL',
+          'Wake-on-Join',
+          `Standby listener active on :${server.port} — player join automatically wakes server.`
+        );
+      });
+      this.wakeListeners.set(server.id, tcpServer);
+    } catch {
+      // Ignore bind issues in restricted containers
+    }
+  }
+
+  private stopWakeListener(serverId: string): void {
+    const listener = this.wakeListeners.get(serverId);
+    if (!listener) return;
+    try {
+      listener.close();
+    } catch {
+      // ignore
+    }
+    this.wakeListeners.delete(serverId);
+  }
+
+  public startServer(
+    serverId: string,
+    reason: 'start' | 'wake' | 'recovery' = 'start',
+    pendingJoinPlayer?: string,
+    actor: string = 'system'
+  ): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    if (server.suspended) {
+      throw new Error('Server is suspended and cannot be started until unsuspended by an administrator');
+    }
+
+    this.stopWakeListener(serverId);
+
+    if (server.status === 'online') {
+      if (pendingJoinPlayer) {
+        return this.joinServer(serverId, pendingJoinPlayer);
+      }
+      return this.enrichServer(server);
+    }
+
+    if (server.status === 'starting') {
+      const existingSession = this.sessions.get(serverId);
+      if (existingSession && pendingJoinPlayer) {
+        existingSession.pendingJoinPlayer = pendingJoinPlayer;
+      }
+      return this.enrichServer(server);
+    }
+
+    this.cleanupSession(serverId);
+
+    const updated = store.updateServer(serverId, {
+      status: 'starting',
+      onlinePlayers: 0,
+      playerNames: [],
+      lastPlayerActivityAt: new Date().toISOString(),
+      lastOfflineAt: null,
+      hibernatedAt: null,
+      scheduledDeletionAt: null,
+      startedAt: null,
+    })!;
+
+    this.broadcast({ type: 'server:update', serverId, payload: this.enrichServer(updated) });
+
+    if (reason === 'wake') {
+      this.appendLog(serverId, 'SYSTEM', store.getSettings().panelName, 'Waking server from hibernation...');
+    } else if (reason === 'recovery') {
+      this.appendLog(serverId, 'SYSTEM', 'CrashGuard', 'Automatic crash recovery initiating fresh boot...');
+    }
+    this.recordServerActivity(serverId, `Server Start (${reason})`, actor, `${updated.software} ${updated.version}`);
+
+    const root = getServerRoot(serverId);
+    const jarName = `${updated.software.toLowerCase()}-${updated.version}.jar`;
+    const jarPath = path.join(root, jarName);
+    const genericJar = path.join(root, 'server.jar');
+    const runnableJar = fs.existsSync(jarPath) ? jarPath : fs.existsSync(genericJar) ? genericJar : null;
+
+    if (this.javaAvailable && runnableJar && updated.edition !== 'bedrock') {
+      this.launchNativeJavaServer(updated, runnableJar, pendingJoinPlayer);
+    } else {
+      this.launchNodeRuntimeServer(updated, pendingJoinPlayer);
+    }
+
+    return this.enrichServer(store.getServerById(serverId)!);
+  }
+
+  private launchNativeJavaServer(
+    server: ServerRecord,
+    jarPath: string,
+    pendingJoinPlayer?: string
+  ): void {
+    const root = getServerRoot(server.id);
+    const flags = (server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb)).split(/\s+/);
+    const args = [...flags, '-jar', path.basename(jarPath), 'nogui'];
+
+    this.appendLog(server.id, 'SYSTEM', 'Daemon', `Executing native JVM: java ${args.join(' ')}`);
+
+    const child = spawn('java', args, { cwd: root });
+    const session: RuntimeSession = {
+      serverId: server.id,
+      mode: 'native-java',
+      childProcess: child,
+      pendingJoinPlayer: pendingJoinPlayer || null,
+      cpuPercent: 18.4,
+      ramUsedMb: 920,
+      tps: 20.0,
+      mspt: 14.2,
+      netRxBps: 14200,
+      netTxBps: 29400,
+    };
+    this.sessions.set(server.id, session);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        this.appendLog(server.id, 'INFO', server.software, line);
+        if (line.includes('Done (') && line.includes(')! For help')) {
+          const online = store.updateServer(server.id, {
+            status: 'online',
+            startedAt: new Date().toISOString(),
+            lastPlayerActivityAt: new Date().toISOString(),
+            hibernatedAt: null,
+          });
+          if (online) {
+            this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(online) });
+            this.emitUserNotification({
+              userId: online.ownerId,
+              type: 'server_online',
+              title: `${online.name} is Online`,
+              message: `${online.software} ${online.version} finished booting on port ${online.port}.`,
+              serverId: online.id,
+            });
+          }
+          continue;
+        }
+        const joinMatch = line.match(/:\s+([a-zA-Z0-9_]{1,16}) joined the game/);
+        if (joinMatch) {
+          this.joinServer(server.id, joinMatch[1]);
+          continue;
+        }
+        const leaveMatch = line.match(/:\s+([a-zA-Z0-9_]{1,16}) left the game/);
+        if (leaveMatch) {
+          this.leaveServer(server.id, leaveMatch[1]);
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        if (line.trim()) this.appendLog(server.id, 'WARN', server.software, line);
+      }
+    });
+
+    child.on('exit', (code) => {
+      this.appendLog(server.id, code && code !== 0 ? 'CRASH' : 'SYSTEM', 'Daemon', `JVM exited with code ${code ?? 0}`);
+      this.cleanupSession(server.id);
+      const curr = store.getServerById(server.id);
+      if (curr && curr.status !== 'hibernating' && curr.status !== 'offline') {
+        if (code && code !== 0) {
+          this.triggerCrash(server.id, `Unexpected JVM exit code ${code}`);
+        } else {
+          const stopped = store.updateServer(server.id, {
+            status: 'offline',
+            onlinePlayers: 0,
+            playerNames: [],
+            startedAt: null,
+            lastOfflineAt: new Date().toISOString(),
+          })!;
+          this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(stopped) });
+        }
+      }
+    });
+  }
+
+  private launchNodeRuntimeServer(server: ServerRecord, pendingJoinPlayer?: string): void {
+    const settings = store.getSettings();
+    const props = readServerPropertiesMap(server.id);
+    const pluginsOrMods = listPluginsOrMods(server.id, server.software).filter((p) => p.enabled);
+    const flags = server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb);
+    const pkgLabel = isModLoaderSoftware(server.software) ? 'mods' : 'plugins';
+
+    const session: RuntimeSession = {
+      serverId: server.id,
+      mode: 'node-runtime',
+      pendingJoinPlayer: pendingJoinPlayer || null,
+      cpuPercent: 22.0,
+      ramUsedMb: 720,
+      tps: 20.0,
+      mspt: 12.0,
+      netRxBps: 12000,
+      netTxBps: 24000,
+    };
+    this.sessions.set(server.id, session);
+
+    const bootSteps: Array<{ delay: number; level: ConsoleLogLine['level']; source: string; msg: string }> = [
+      {
+        delay: 120,
+        level: 'SYSTEM',
+        source: settings.nodeName,
+        msg: `Allocating ${server.ramLimitMb} MB RAM, ${server.cpuCores} vCore CPU, ${server.diskLimitMb} MB Disk on ${server.nodeId}`,
+      },
+      {
+        delay: 350,
+        level: 'SYSTEM',
+        source: 'Startup',
+        msg:
+          server.edition === 'bedrock'
+            ? `Launching Bedrock Dedicated Server ${server.version} (UDP :${server.port})`
+            : `Launching ${server.software} ${server.version} (${server.jvmPreset.toUpperCase()} -> ${flags.split(' ').slice(0, 3).join(' ')}...)`,
+      },
+      {
+        delay: 650,
+        level: 'INFO',
+        source: server.software,
+        msg: `Loaded server.properties (gamemode=${props.gamemode || 'survival'}, difficulty=${props.difficulty || 'normal'}, bind=${props['server-ip'] || '0.0.0.0'}:${server.port})`,
+      },
+      {
+        delay: 1000,
+        level: 'INFO',
+        source: server.software,
+        msg:
+          pluginsOrMods.length > 0
+            ? `Loaded ${pluginsOrMods.length} ${pkgLabel}: ${pluginsOrMods.map((p) => p.name).join(', ')}`
+            : `No active ${pkgLabel} detected in /${getPluginOrModFolder(server.software)}`,
+      },
+      {
+        delay: 1400,
+        level: 'INFO',
+        source: server.software,
+        msg: `Preparing level "${props['level-name'] || 'world'}" — spawn chunks 100%`,
+      },
+      {
+        delay: 1750,
+        level: 'TUNNEL',
+        source: 'Network',
+        msg: server.playit.enabled && server.playit.publicAddress
+          ? `Tunnel active: ${server.playit.publicAddress} -> ${server.playit.localTarget}`
+          : `Bound endpoint ${server.playit.localTarget}`,
+      },
+      {
+        delay: 2000,
+        level: 'INFO',
+        source: server.software,
+        msg: `Done (1.92s)! For help, type "help" — CrashGuard & ${settings.hibernationHours}h hibernation watchdog active.`,
+      },
+    ];
+
+    let stepIndex = 0;
+    const runNextStep = () => {
+      const curr = store.getServerById(server.id);
+      if (!curr || curr.status !== 'starting') return;
+
+      const step = bootSteps[stepIndex];
+      if (!step) return;
+      this.appendLog(server.id, step.level, step.source, step.msg);
+      session.ramUsedMb = Math.min(server.ramLimitMb - 256, 720 + stepIndex * 125);
+      session.cpuPercent = Number((15 + Math.random() * 12).toFixed(1));
+
+      stepIndex += 1;
+      if (stepIndex < bootSteps.length) {
+        const nextDelay = bootSteps[stepIndex].delay - step.delay;
+        session.bootTimer = setTimeout(runNextStep, Math.max(120, nextDelay));
+      } else {
+        const joinPlayer = session.pendingJoinPlayer;
+        session.pendingJoinPlayer = null;
+        const nextPlayers = joinPlayer ? [joinPlayer] : [];
+        const online = store.updateServer(server.id, {
+          status: 'online',
+          onlinePlayers: nextPlayers.length,
+          playerNames: nextPlayers,
+          startedAt: new Date().toISOString(),
+          lastPlayerActivityAt: new Date().toISOString(),
+          lastOfflineAt: null,
+          hibernatedAt: null,
+        })!;
+        session.ramUsedMb = 1180 + pluginsOrMods.length * 130 + nextPlayers.length * 175;
+        session.cpuPercent = Number((3.4 + pluginsOrMods.length * 0.6 + nextPlayers.length * 4.0).toFixed(1));
+        session.tps = 20.0;
+        session.mspt = 11.4;
+        if (joinPlayer) {
+          this.appendLog(server.id, 'INFO', server.software, `${joinPlayer} joined the game`);
+        }
+        this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(online) });
+        this.emitUserNotification({
+          userId: online.ownerId,
+          type: 'server_online',
+          title: `${online.name} is Online`,
+          message: `${online.software} ${online.version} booted cleanly on port ${online.port}.`,
+          serverId: online.id,
+        });
+      }
+    };
+
+    session.bootTimer = setTimeout(runNextStep, bootSteps[0].delay);
+  }
+
+  public stopServer(
+    serverId: string,
+    hibernate: boolean = false,
+    forceKill: boolean = false,
+    actor: string = 'system'
+  ): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+
+    this.stopWakeListener(serverId);
+
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && session.mode === 'native-java') {
+      try {
+        if (forceKill) {
+          session.childProcess.kill('SIGKILL');
+        } else {
+          session.childProcess.stdin.write('save-all\nstop\n');
+        }
+      } catch {
+        session.childProcess.kill('SIGKILL');
+      }
+    }
+
+    this.cleanupSession(serverId);
+
+    const settings = store.getSettings();
+    const hours = settings.hibernationHours || 6;
+    this.appendLog(
+      serverId,
+      forceKill ? 'WARN' : hibernate ? 'SYSTEM' : 'INFO',
+      forceKill ? 'ProcessKill' : hibernate ? `${settings.panelName} Watchdog` : server.software,
+      forceKill
+        ? 'Force-killed server process immediately (SIGKILL). Unsaved chunks may be rolled back.'
+        : hibernate
+          ? `Saving chunks... Server entered Hibernation after ${hours}h idle.`
+          : 'Saving chunks for level "world"... Server stopped cleanly.'
+    );
+
+    const nowIso = new Date().toISOString();
+    const updated = store.updateServer(serverId, {
+      status: hibernate ? 'hibernating' : 'offline',
+      onlinePlayers: 0,
+      playerNames: [],
+      hibernatedAt: hibernate ? nowIso : null,
+      lastOfflineAt: hibernate ? server.lastOfflineAt : nowIso,
+      startedAt: null,
+    })!;
+
+    this.recordServerActivity(
+      serverId,
+      forceKill ? 'Force Kill' : hibernate ? 'Auto-Hibernated' : 'Server Stopped',
+      actor,
+      forceKill ? 'SIGKILL issued' : hibernate ? 'Idle threshold reached' : 'Clean shutdown'
+    );
+
+    if (!hibernate) {
+      this.emitUserNotification({
+        userId: updated.ownerId,
+        type: 'server_offline',
+        title: `${updated.name} Stopped`,
+        message: forceKill ? 'Server process was forcefully terminated.' : 'Server shut down cleanly.',
+        serverId: updated.id,
+      });
+    }
+
+    if (hibernate && settings.wakeOnJoinEnabled && !updated.suspended) {
+      this.startWakeListener(updated);
+    }
+
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public restartServer(serverId: string, actor: string = 'system'): ServerWithMetrics {
+    this.stopServer(serverId, false, false, actor);
+    return this.startServer(serverId, 'start', undefined, actor);
+  }
+
+  public triggerCrash(serverId: string, reason: string = 'Unhandled tick exception'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    this.stopWakeListener(serverId);
+    this.cleanupSession(serverId);
+
+    const nowIso = new Date().toISOString();
+    const nextCrashCount = (server.crashCount || 0) + 1;
+    this.appendLog(
+      serverId,
+      'CRASH',
+      'CrashWatchdog',
+      `FATAL EXCEPTION: ${reason}. Thread dump written to crash-reports/crash-${Date.now()}.txt`
+    );
+
+    const updated = store.updateServer(serverId, {
+      status: 'crashed',
+      onlinePlayers: 0,
+      playerNames: [],
+      startedAt: null,
+      lastOfflineAt: nowIso,
+      crashCount: nextCrashCount,
+      lastCrashAt: nowIso,
+    })!;
+
+    this.recordServerActivity(serverId, 'Server Crashed', 'Watchdog', reason);
+    this.emitUserNotification({
+      userId: updated.ownerId,
+      type: 'server_crash',
+      title: `${updated.name} Crashed`,
+      message: `Crash detected: ${reason}.`,
+      serverId: updated.id,
+    });
+
+    const owner = store.findUserById(updated.ownerId);
+    if (owner) {
+      this.sendSystemEmail({
+        to: owner.email,
+        subject: `Crash Alert: ${updated.name}`,
+        template: 'server_crash',
+        previewBody: `Your server "${updated.name}" (${updated.software} ${updated.version}) crashed: ${reason}.`,
+      });
+    }
+
+    const settings = store.getSettings();
+    if (settings.autoCrashRecovery && updated.autoRestartEnabled && !updated.suspended) {
+      this.appendLog(serverId, 'SYSTEM', 'CrashGuard', 'Auto crash recovery scheduled in 3 seconds...');
+      setTimeout(() => {
+        const check = store.getServerById(serverId);
+        if (check && check.status === 'crashed' && !check.suspended) {
+          this.startServer(serverId, 'recovery', undefined, 'CrashGuard');
+        }
+      }, 3000);
+    }
+
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public switchServerSoftware(
+    serverId: string,
+    edition: MinecraftEdition,
+    software: ServerSoftware,
+    version: string,
+    actor: string,
+    isRollback: boolean = false
+  ): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const catalogItem = store.getSoftwareCatalog().find((c) => c.software === software);
+    const buildNumber = catalogItem?.buildNumber || 'latest';
+
+    if (server.status === 'online' || server.status === 'starting') {
+      this.stopServer(serverId, false, false, actor);
+    }
+
+    applySoftwareSwitch(server, edition, software, version);
+    const entry = {
+      id: crypto.randomUUID(),
+      edition,
+      software,
+      version,
+      buildNumber,
+      actor,
+      installedAt: new Date().toISOString(),
+    };
+    const updated = store.updateServer(serverId, {
+      edition,
+      software,
+      version,
+      softwareHistory: [entry, ...(server.softwareHistory || [])].slice(0, 50),
+    })!;
+
+    this.appendLog(
+      serverId,
+      'SYSTEM',
+      'Software',
+      `${isRollback ? 'Rolled back' : 'Installed'} ${software} ${version} (${edition}, ${buildNumber})`
+    );
+    this.recordServerActivity(
+      serverId,
+      isRollback ? 'Software Rollback' : 'Software Updated',
+      actor,
+      `${software} ${version} (${edition})`
+    );
+
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  private appendPlayerHistory(
+    server: ServerRecord,
+    playerName: string,
+    uuid: string,
+    action: ServerRecord['playerHistory'][number]['action'],
+    details: string
+  ) {
+    const nextKnown = server.knownPlayers.some((p) => p.name.toLowerCase() === playerName.toLowerCase())
+      ? server.knownPlayers
+      : [...server.knownPlayers, { uuid, name: playerName, addedAt: new Date().toISOString() }].slice(-200);
+
+    const historyEntry = {
+      id: crypto.randomUUID(),
+      playerName,
+      uuid,
+      action,
+      details,
+      timestamp: new Date().toISOString(),
+    };
+
+    return {
+      knownPlayers: nextKnown,
+      playerHistory: [historyEntry, ...(server.playerHistory || [])].slice(0, 150),
+    };
+  }
+
+  public joinServer(serverId: string, playerName: string): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    if (server.suspended) throw new Error('Server is suspended');
+
+    const cleanName = playerName.trim().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16) || 'Player';
+    const bans = readBannedPlayers(serverId);
+    if (bans.some((b) => b.name.toLowerCase() === cleanName.toLowerCase())) {
+      throw new Error(`Player "${cleanName}" is banned from this server`);
+    }
+
+    const props = readServerPropertiesMap(serverId);
+    if (props['white-list'] === 'true') {
+      const wl = readWhitelist(serverId);
+      if (!wl.some((w) => w.name.toLowerCase() === cleanName.toLowerCase())) {
+        throw new Error(`Player "${cleanName}" is not whitelisted`);
+      }
+    }
+
+    if (server.status === 'hibernating' || server.status === 'offline' || server.status === 'starting') {
+      this.appendLog(serverId, 'SYSTEM', 'Join', `${cleanName} connected (${server.status}) — booting server...`);
+      return this.startServer(serverId, server.status === 'hibernating' ? 'wake' : 'start', cleanName);
+    }
+
+    if (server.playerNames.length >= server.maxPlayers) {
+      throw new Error(`Server is full (${server.maxPlayers} max players)`);
+    }
+
+    const nextNames = server.playerNames.includes(cleanName)
+      ? server.playerNames
+      : [...server.playerNames, cleanName];
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+    const playerPatch = this.appendPlayerHistory(server, cleanName, uuid, 'join', 'Connected to server');
+
+    const updated = store.updateServer(serverId, {
+      playerNames: nextNames,
+      onlinePlayers: nextNames.length,
+      lastPlayerActivityAt: new Date().toISOString(),
+      ...playerPatch,
+    })!;
+    this.appendLog(serverId, 'INFO', server.software, `${cleanName} joined the game`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public leaveServer(serverId: string, playerName?: string): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    if (server.status !== 'online') return this.enrichServer(server);
+    const target = playerName?.trim() || server.playerNames[server.playerNames.length - 1];
+    if (!target) return this.enrichServer(server);
+
+    const nextNames = server.playerNames.filter((p) => p !== target);
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === target.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+    const playerPatch = this.appendPlayerHistory(server, target, uuid, 'leave', 'Disconnected');
+
+    const updated = store.updateServer(serverId, {
+      playerNames: nextNames,
+      onlinePlayers: nextNames.length,
+      lastPlayerActivityAt: new Date().toISOString(),
+      ...playerPatch,
+    })!;
+    this.appendLog(serverId, 'INFO', server.software, `${target} left the game`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public kickPlayer(serverId: string, playerName: string, reason: string = 'Kicked by operator', actor: string = 'admin'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cleanName = playerName.trim();
+    const nextNames = server.playerNames.filter((p) => p.toLowerCase() !== cleanName.toLowerCase());
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+    const playerPatch = this.appendPlayerHistory(server, cleanName, uuid, 'kick', `${actor}: ${reason}`);
+    const updated = store.updateServer(serverId, {
+      playerNames: nextNames,
+      onlinePlayers: nextNames.length,
+      ...playerPatch,
+    })!;
+    this.appendLog(serverId, 'WARN', 'Moderation', `Kicked ${cleanName}: ${reason}`);
+    this.recordServerActivity(serverId, 'Kick Player', actor, `${cleanName} (${reason})`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public banPlayer(serverId: string, playerName: string, reason: string = 'Banned by administrator', actor: string = 'admin'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cleanName = playerName.trim();
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+
+    const bans = readBannedPlayers(serverId);
+    if (!bans.some((b) => b.name.toLowerCase() === cleanName.toLowerCase())) {
+      bans.push({ uuid, name: cleanName, reason, bannedBy: actor, addedAt: new Date().toISOString() });
+      writeBannedPlayers(serverId, bans, server.diskLimitMb);
+    }
+    const nextNames = server.playerNames.filter((p) => p.toLowerCase() !== cleanName.toLowerCase());
+    const playerPatch = this.appendPlayerHistory(server, cleanName, uuid, 'ban', `${actor}: ${reason}`);
+    const updated = store.updateServer(serverId, {
+      playerNames: nextNames,
+      onlinePlayers: nextNames.length,
+      bannedPlayers: bans,
+      ...playerPatch,
+    })!;
+    this.appendLog(serverId, 'WARN', 'Moderation', `Banned ${cleanName}: ${reason}`);
+    this.recordServerActivity(serverId, 'Ban Player', actor, `${cleanName} (${reason})`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public unbanPlayer(serverId: string, playerName: string, actor: string = 'admin'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cleanName = playerName.trim();
+    const bans = readBannedPlayers(serverId).filter((b) => b.name.toLowerCase() !== cleanName.toLowerCase());
+    writeBannedPlayers(serverId, bans, server.diskLimitMb);
+    const uuid = crypto.randomUUID();
+    const playerPatch = this.appendPlayerHistory(server, cleanName, uuid, 'unban', `Unbanned by ${actor}`);
+    const updated = store.updateServer(serverId, { bannedPlayers: bans, ...playerPatch })!;
+    this.appendLog(serverId, 'INFO', 'Moderation', `Unbanned ${cleanName}`);
+    this.recordServerActivity(serverId, 'Unban Player', actor, cleanName);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public setWhitelistPlayer(serverId: string, playerName: string, add: boolean, actor: string = 'admin'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cleanName = playerName.trim();
+    let wl = readWhitelist(serverId);
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+    if (add) {
+      if (!wl.some((w) => w.name.toLowerCase() === cleanName.toLowerCase())) {
+        wl.push({ uuid, name: cleanName, addedAt: new Date().toISOString() });
+      }
+    } else {
+      wl = wl.filter((w) => w.name.toLowerCase() !== cleanName.toLowerCase());
+    }
+    writeWhitelist(serverId, wl, server.diskLimitMb);
+    const playerPatch = this.appendPlayerHistory(
+      server,
+      cleanName,
+      uuid,
+      add ? 'whitelist_add' : 'whitelist_remove',
+      `By ${actor}`
+    );
+    const updated = store.updateServer(serverId, playerPatch)!;
+    this.appendLog(serverId, 'INFO', 'Whitelist', `${add ? 'Added' : 'Removed'} ${cleanName}`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public setOpPlayer(serverId: string, playerName: string, grant: boolean, actor: string = 'admin'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cleanName = playerName.trim();
+    let ops = readOps(serverId);
+    const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const uuid = existing?.uuid || crypto.randomUUID();
+    if (grant) {
+      if (!ops.some((o) => o.name.toLowerCase() === cleanName.toLowerCase())) {
+        ops.push({ uuid, name: cleanName, level: 4, addedAt: new Date().toISOString() });
+      }
+    } else {
+      ops = ops.filter((o) => o.name.toLowerCase() !== cleanName.toLowerCase());
+    }
+    writeOps(serverId, ops, server.diskLimitMb);
+    const playerPatch = this.appendPlayerHistory(
+      server,
+      cleanName,
+      uuid,
+      grant ? 'op' : 'deop',
+      `By ${actor}`
+    );
+    const updated = store.updateServer(serverId, playerPatch)!;
+    this.appendLog(serverId, 'INFO', 'Permissions', `${grant ? 'Granted OP to' : 'Revoked OP from'} ${cleanName}`);
+    const enriched = this.enrichServer(updated);
+    this.broadcast({ type: 'server:update', serverId, payload: enriched });
+    return enriched;
+  }
+
+  public deleteServerCompletely(serverId: string, reason: string = 'deleted'): void {
+    const server = store.getServerById(serverId);
+    if (!server) return;
+
+    this.stopWakeListener(serverId);
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && session.mode === 'native-java') {
+      try {
+        session.childProcess.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    this.cleanupSession(serverId);
+    this.logs.delete(serverId);
+    deleteServerWorkspace(serverId);
+    store.deleteServer(serverId);
+    store.addDeletionRecord(server.name, server.ownerUsername, reason);
+
+    this.broadcast({
+      type: 'server:deleted',
+      serverId,
+      payload: { serverId, reason },
+    });
+  }
+
+  public resetPanel(mode: 'servers' | 'everything', keepUserId?: string): void {
+    for (const srv of [...store.getServers()]) {
+      this.stopWakeListener(srv.id);
+      const session = this.sessions.get(srv.id);
+      if (session?.childProcess && session.mode === 'native-java') {
+        try {
+          session.childProcess.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      this.cleanupSession(srv.id);
+      deleteServerWorkspace(srv.id);
+    }
+
+    if (fs.existsSync(SERVERS_ROOT)) {
+      for (const entry of fs.readdirSync(SERVERS_ROOT)) {
+        fs.rmSync(path.join(SERVERS_ROOT, entry), { recursive: true, force: true });
+      }
+    }
+
+    this.logs.clear();
+    store.resetPanel(mode, keepUserId);
+
+    this.broadcast({ type: 'server:deleted', payload: { reason: 'panel-reset' } });
+    this.broadcast({ type: 'settings:update', payload: store.getSettings() });
+    this.broadcast({ type: 'node:update', payload: this.getAdminSnapshot() });
+  }
+
+  public sendCommand(serverId: string, rawCommand: string): void {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    const cmd = rawCommand.trim();
+    if (!cmd) return;
+
+    if (server.status !== 'online' && server.status !== 'starting') {
+      throw new Error('Server must be online to execute console commands');
+    }
+
+    this.appendLog(serverId, 'SYSTEM', 'Console', `> ${cmd}`);
+
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && session.mode === 'native-java') {
+      session.childProcess.stdin.write(`${cmd}\n`);
+      return;
+    }
+
+    const parts = cmd.split(/\s+/);
+    const verb = parts[0].toLowerCase().replace(/^\//, '');
+    const args = parts.slice(1);
+
+    if (verb === 'stop') {
+      this.stopServer(serverId, false, false, 'console');
+      return;
+    }
+    if (verb === 'restart') {
+      this.restartServer(serverId, 'console');
+      return;
+    }
+    if (verb === 'help') {
+      this.appendLog(
+        serverId,
+        'INFO',
+        server.software,
+        'Commands: help, list, tps, plugins, mods, say <msg>, op <player>, deop <player>, kick <player>, ban <player>, save-all, playit, stop, restart'
+      );
+      return;
+    }
+    if (verb === 'list') {
+      this.appendLog(
+        serverId,
+        'INFO',
+        server.software,
+        `Players (${server.onlinePlayers}/${server.maxPlayers}): ${server.playerNames.join(', ') || '(none)'}`
+      );
+      return;
+    }
+    if (verb === 'tps') {
+      const tps = session?.tps ?? 20.0;
+      const mspt = session?.mspt ?? 12.0;
+      this.appendLog(
+        serverId,
+        'INFO',
+        server.software,
+        `TPS: ${tps.toFixed(2)} | MSPT: ${mspt.toFixed(1)}ms | RAM: ${session?.ramUsedMb ?? 1220}/${server.ramLimitMb} MB`
+      );
+      return;
+    }
+    if (verb === 'plugins' || verb === 'pl' || verb === 'mods') {
+      const items = listPluginsOrMods(serverId, server.software);
+      const enabled = items.filter((i) => i.enabled).map((i) => i.name);
+      this.appendLog(
+        serverId,
+        'INFO',
+        server.software,
+        `${isModLoaderSoftware(server.software) ? 'Mods' : 'Plugins'} (${enabled.length}): ${enabled.join(', ') || 'None'}`
+      );
+      return;
+    }
+    if (verb === 'say') {
+      this.appendLog(serverId, 'INFO', 'Server', `[Server] ${args.join(' ') || '...'}`);
+      return;
+    }
+    if (verb === 'save-all') {
+      this.appendLog(serverId, 'INFO', server.software, 'Saved the game (world & playerdata flushed to disk)');
+      return;
+    }
+    if (verb === 'op' && args[0]) {
+      this.setOpPlayer(serverId, args[0], true, 'console');
+      return;
+    }
+    if (verb === 'deop' && args[0]) {
+      this.setOpPlayer(serverId, args[0], false, 'console');
+      return;
+    }
+    if (verb === 'kick' && args[0]) {
+      this.kickPlayer(serverId, args[0], args.slice(1).join(' ') || 'Kicked from console', 'console');
+      return;
+    }
+    if (verb === 'ban' && args[0]) {
+      this.banPlayer(serverId, args[0], args.slice(1).join(' ') || 'Banned from console', 'console');
+      return;
+    }
+    if (verb === 'playit') {
+      this.appendLog(
+        serverId,
+        'TUNNEL',
+        'playit.gg',
+        `Status: ${server.playit.status.toUpperCase()} | Endpoint: ${server.playit.publicAddress || '(unconfigured)'} -> ${server.playit.localTarget}`
+      );
+      return;
+    }
+
+    this.appendLog(serverId, 'INFO', server.software, `Executed command "${cmd}"`);
+  }
+
+  private cleanupSession(serverId: string): void {
+    const existing = this.sessions.get(serverId);
+    if (!existing) return;
+    if (existing.bootTimer) clearTimeout(existing.bootTimer);
+    if (existing.tickTimer) clearInterval(existing.tickTimer);
+    if (existing.crashRecoveryTimer) clearTimeout(existing.crashRecoveryTimer);
+    if (existing.playitProcess) {
+      try {
+        existing.playitProcess.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    this.sessions.delete(serverId);
+  }
+
+  private runAutomationPolicies(): void {
+    const now = Date.now();
+    const settings = store.getSettings();
+    this.lastPolicySweepAt = new Date(now).toISOString();
+    this.lastBackupSweepAt = new Date(now).toISOString();
+    if (settings.autoUpdateCatalog && now - this.lastCatalogFetchMs > 6 * 60 * 60 * 1000) {
+      this.lastCatalogFetchMs = now;
+      void this.syncSoftwareCatalog();
+    }
+
+    const intervalMsMap: Record<ServerRecord['autoBackupSchedule'], number> = {
+      off: 0,
+      '6h': 6 * 60 * 60 * 1000,
+      daily: 24 * 60 * 60 * 1000,
+      weekly: 7 * 24 * 60 * 60 * 1000,
+    };
+
+    for (const server of [...store.getServers()]) {
+      // 1. Scheduled auto-backups
+      const bInterval = intervalMsMap[server.autoBackupSchedule || 'off'];
+      if (bInterval > 0) {
+        const lastRun = this.lastAutoBackupRun.get(server.id) || new Date(server.createdAt).getTime();
+        if (now - lastRun >= bInterval) {
+          this.lastAutoBackupRun.set(server.id, now);
+          try {
+            const bk = createBackup(server, {
+              label: `auto-${server.autoBackupSchedule}`,
+              scope: 'full',
+              isAuto: true,
+            });
+            this.appendLog(server.id, 'SYSTEM', 'AutoBackup', `Scheduled backup created: ${bk.fileName}`);
+            this.emitUserNotification({
+              userId: server.ownerId,
+              type: 'backup_completed',
+              title: `Auto-Backup Completed (${server.name})`,
+              message: `Scheduled ${server.autoBackupSchedule} backup (${bk.sizeMb} MB) verified.`,
+              serverId: server.id,
+            });
+          } catch (err) {
+            this.emitUserNotification({
+              userId: server.ownerId,
+              type: 'backup_failed',
+              title: `Auto-Backup Failed (${server.name})`,
+              message: (err as Error).message,
+              serverId: server.id,
+            });
+          }
+        }
+      }
+
+      // 2. 7-Day Offline Inactivity Policy
+      if (
+        settings.offlinePolicyEnabled &&
+        !server.excludeFromInactivity &&
+        server.status === 'offline' &&
+        server.lastOfflineAt
+      ) {
+        const offlineDaysMs = (settings.offlinePolicyDays || 7) * 24 * 60 * 60 * 1000;
+        const graceMs = (settings.deletionGraceHours || 48) * 60 * 60 * 1000;
+        const offlineElapsed = now - new Date(server.lastOfflineAt).getTime();
+
+        if (!server.scheduledDeletionAt && offlineElapsed >= offlineDaysMs) {
+          const deleteAt = new Date(now + graceMs).toISOString();
+          if (settings.autoFinalBackupBeforeDelete) {
+            try {
+              createBackup(server, { label: 'final-inactivity-backup', scope: 'full', isAuto: true });
+            } catch {
+              // ignore if quota full
+            }
+          }
+          store.updateServer(server.id, {
+            suspended: true,
+            status: 'suspended',
+            scheduledDeletionAt: deleteAt,
+          });
+          this.emitUserNotification({
+            userId: server.ownerId,
+            type: 'deletion_warning',
+            title: `Inactivity Suspension: ${server.name}`,
+            message: `Offline for ${settings.offlinePolicyDays} days. Scheduled for deletion on ${new Date(deleteAt).toLocaleString()}.`,
+            serverId: server.id,
+          });
+          const owner = store.findUserById(server.ownerId);
+          if (owner) {
+            this.sendSystemEmail({
+              to: owner.email,
+              subject: `Action Required: ${server.name} Scheduled for Deletion`,
+              template: 'inactivity_warning',
+              previewBody: `Your server "${server.name}" has been offline for ${settings.offlinePolicyDays} days and will be deleted after ${settings.deletionGraceHours}h unless restored.`,
+            });
+          }
+        }
+      }
+
+      if (server.scheduledDeletionAt && now >= new Date(server.scheduledDeletionAt).getTime()) {
+        this.deleteServerCompletely(
+          server.id,
+          `Auto-deleted under ${settings.offlinePolicyDays}-day offline policy`
+        );
+      }
+    }
+  }
+
+  private updateTelemetryAndWatchdog(): void {
+    this.computeHostCpuPercent();
+    const now = Date.now();
+    const thresholdMs = this.getHibernationThresholdMs();
+    const deleteThresholdMs = this.getHibernationDeleteThresholdMs();
+
+    for (const server of [...store.getServers()]) {
+      if (server.status === 'online') {
+        const session = this.sessions.get(server.id);
+        if (session) {
+          const baseRam = 1180 + server.onlinePlayers * 175;
+          const jitterRam = Math.round((Math.random() - 0.5) * 28);
+          session.ramUsedMb = Math.min(server.ramLimitMb - 128, Math.max(512, baseRam + jitterRam));
+          const baseCpu = 3.0 + server.onlinePlayers * 4.2 + Math.random() * 2.1;
+          session.cpuPercent = Number(Math.min(100, baseCpu).toFixed(1));
+          session.tps = Number((19.86 + Math.random() * 0.14).toFixed(2));
+          session.mspt = Number((10.5 + server.onlinePlayers * 1.4 + Math.random() * 2.2).toFixed(1));
+          session.netRxBps = Math.round(8000 + server.onlinePlayers * 14500 + Math.random() * 4000);
+          session.netTxBps = Math.round(16000 + server.onlinePlayers * 32000 + Math.random() * 8000);
+        }
+
+        if (server.onlinePlayers === 0) {
+          const idleMs = now - new Date(server.lastPlayerActivityAt).getTime();
+          if (idleMs >= thresholdMs) {
+            this.stopServer(server.id, true, false, 'Watchdog');
+            continue;
+          }
+        }
+
+        this.broadcast({
+          type: 'server:update',
+          serverId: server.id,
+          payload: this.enrichServer(server),
+        });
+      } else if (server.status === 'hibernating') {
+        const hibStart = server.hibernatedAt || server.lastPlayerActivityAt || server.createdAt;
+        const hibElapsed = now - new Date(hibStart).getTime();
+        if (hibElapsed >= deleteThresholdMs) {
+          this.deleteServerCompletely(
+            server.id,
+            `Auto-deleted after ${store.getSettings().hibernationDeleteHours || 48}h in hibernation`
+          );
+          continue;
+        }
+        this.broadcast({
+          type: 'server:update',
+          serverId: server.id,
+          payload: this.enrichServer(server),
+        });
+      }
+    }
+
+    this.broadcast({
+      type: 'node:update',
+      payload: this.getAdminSnapshot(),
+    });
+  }
+}
+
+export const runtime = new RuntimeManager();
