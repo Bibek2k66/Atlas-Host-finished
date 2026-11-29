@@ -33,5 +33,34 @@ export const createPool = (): Pool => {
   return global._postgresPool;
 };
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+let db: ReturnType<typeof drizzle<typeof schema>>;
+try {
+  if (!isSqlConfigured()) {
+    throw new Error('SQL environment variables not configured');
+  }
+  const pool = createPool();
+  db = drizzle(pool, { schema });
+} catch {
+  if (isSqlConfigured()) {
+    console.warn('[AI Studio] Database not connected — using mock');
+  }
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d: { data?: unknown }) => d?.data ?? {},
+    update: async (d: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+  const chainProxy: unknown = new Proxy(async () => [], {
+    get: (_target, prop) => {
+      if (prop === 'then') return undefined;
+      if (prop === 'query') return new Proxy({}, { get: () => noOp });
+      return () => chainProxy;
+    },
+    apply: () => chainProxy,
+  });
+  db = chainProxy as ReturnType<typeof drizzle<typeof schema>>;
+}
+
+export { db };

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import path from 'path';
 import type { PermissionKey, RoleDefinition, UserRole } from '../shared/types.ts';
 
@@ -9,7 +9,8 @@ const SESSION_SECRET =
     ? process.env.SESSION_SECRET.trim()
     : crypto.randomBytes(32).toString('hex');
 
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_COOKIE_NAME = 'atlas_session';
 
 export interface SessionPayload {
   userId: string;
@@ -42,7 +43,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export function signSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
   const fullPayload: SessionPayload = {
     ...payload,
-    exp: Date.now() + TOKEN_TTL_MS,
+    exp: Date.now() + SESSION_TTL_MS,
   };
   const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
@@ -79,6 +80,80 @@ export function extractBearerToken(req: Request): string | null {
     return auth.slice(7).trim();
   }
   return null;
+}
+
+export function parseCookies(cookieHeader: string | undefined | null): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+export function generateSessionToken(): { rawToken: string; tokenHash: string; expiresAt: string } {
+  const rawToken = `atlas_sess_${crypto.randomBytes(32).toString('hex')}`;
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  return { rawToken, tokenHash, expiresAt };
+}
+
+export function hashSessionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+export function setSessionCookie(res: Response, rawToken: string, maxAgeMs: number = SESSION_TTL_MS): void {
+  const maxAgeSec = Math.max(60, Math.floor(maxAgeMs / 1000));
+  const expiresUtc = new Date(Date.now() + maxAgeMs).toUTCString();
+  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresUtc}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+}
+
+export function clearSessionCookie(res: Response): void {
+  const cookie = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookie);
+}
+
+export function verifyCsrfForCookieAuth(req: Request): boolean {
+  const xrw = req.headers['x-requested-with'];
+  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const expectedHost = (
+    typeof forwardedHost === 'string' && forwardedHost.trim()
+      ? forwardedHost.split(',')[0].trim()
+      : req.headers.host || ''
+  ).toLowerCase();
+
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      return Boolean(expectedHost && originHost === expectedHost);
+    } catch {
+      return false;
+    }
+  }
+  const refererHeader = req.headers.referer;
+  if (typeof refererHeader === 'string' && refererHeader.trim()) {
+    try {
+      const refHost = new URL(refererHeader).host.toLowerCase();
+      return Boolean(expectedHost && refHost === expectedHost);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function normalizeIp(rawIp: string | undefined | null): string {

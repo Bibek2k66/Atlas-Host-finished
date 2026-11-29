@@ -23,8 +23,15 @@ import {
   Replace,
   Code2,
   CheckSquare,
+  RotateCcw,
+  PackageOpen,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import {
+  collectDroppedFiles,
+  uploadManager,
+  type UploadJobSnapshot,
+} from '../lib/uploadManager.ts';
 import type { FileEntry, FileOperationEntry, ServerWithMetrics } from '../../shared/types.ts';
 
 interface FileManagerViewProps {
@@ -37,7 +44,14 @@ function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatSpeed(bps: number): string {
+  if (!bps || bps <= 0) return '0 KB/s';
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(0)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
 function getFileIcon(entry: FileEntry) {
@@ -99,7 +113,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   const [extractOnUpload, setExtractOnUpload] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [transferProgress, setTransferProgress] = useState<string | null>(null);
-  const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [uploadJobs, setUploadJobs] = useState<UploadJobSnapshot[]>([]);
 
   const [editingFile, setEditingFile] = useState<{
     path: string;
@@ -121,8 +135,26 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
     paths: string[];
     targetValue: string;
   } | null>(null);
+  const [unzipModal, setUnzipModal] = useState<{
+    zipPaths: string[];
+    destDir: string;
+    deleteAfter: boolean;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const currentPathRef = useRef(currentPath);
+
+  useEffect(() => {
+    currentPathRef.current = currentPath;
+  }, [currentPath]);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
 
   async function loadDirectory(dirPath: string = currentPath) {
     setLoading(true);
@@ -144,9 +176,32 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
     setEditingFile(null);
   }, [server.id]);
 
+  useEffect(() => {
+    const unsubJobs = uploadManager.subscribe((allJobs) => {
+      setUploadJobs(allJobs.filter((j) => j.serverId === server.id));
+    });
+    const unsubCompleted = uploadManager.onCompleted(({ serverId, server: updatedSrv }) => {
+      if (serverId !== server.id) return;
+      if (updatedSrv) onServerUpdate(updatedSrv);
+      void loadDirectory(currentPathRef.current);
+    });
+    return () => {
+      unsubJobs();
+      unsubCompleted();
+    };
+  }, [server.id]);
+
   async function openEntry(entry: FileEntry) {
     if (entry.isDirectory) {
       await loadDirectory(entry.path);
+      return;
+    }
+    if (entry.extension.toLowerCase() === '.zip' || entry.name.toLowerCase().endsWith('.zip')) {
+      setUnzipModal({
+        zipPaths: [entry.path],
+        destDir: currentPath,
+        deleteAfter: false,
+      });
       return;
     }
     try {
@@ -268,11 +323,41 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   }
 
   async function handleExtractZip(entry: FileEntry) {
-    setTransferProgress(`Extracting ${entry.name}...`);
+    setTransferProgress(`Unzipping ${entry.name}...`);
     try {
-      const res = await api.extractZip(server.id, entry.path, currentPath);
+      const res = await api.extractZip(server.id, entry.path, currentPath, false);
       onServerUpdate(res.server);
-      onNotify(`Extracted ${res.filesExtracted} files from ${entry.name}`);
+      onNotify(`Unzipped ${res.filesExtracted} files from ${entry.name}`);
+      await loadDirectory(currentPath);
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setTransferProgress(null);
+    }
+  }
+
+  async function handleUnzipModalSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!unzipModal || unzipModal.zipPaths.length === 0) return;
+    const cleanDest = unzipModal.destDir.trim().replace(/^\/+|\/+$/g, '');
+    setTransferProgress(
+      `Unzipping ${unzipModal.zipPaths.length} archive${unzipModal.zipPaths.length === 1 ? '' : 's'}...`
+    );
+    try {
+      let totalFiles = 0;
+      let latestServer: ServerWithMetrics | null = null;
+      for (const zp of unzipModal.zipPaths) {
+        const res = await api.extractZip(server.id, zp, cleanDest, unzipModal.deleteAfter);
+        totalFiles += res.filesExtracted;
+        latestServer = res.server;
+      }
+      if (latestServer) onServerUpdate(latestServer);
+      onNotify(
+        `Unzipped ${totalFiles} file${totalFiles === 1 ? '' : 's'} into /${cleanDest || ''}${
+          unzipModal.deleteAfter ? ' (removed ZIP)' : ''
+        }`
+      );
+      setUnzipModal(null);
       await loadDirectory(currentPath);
     } catch (err) {
       onNotify((err as Error).message, true);
@@ -343,37 +428,37 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
     }
   }
 
-  async function uploadFileList(files: FileList | File[]) {
-    if (files.length === 0) return;
-    setUploadPercent(0);
-    setTransferProgress(`Uploading ${files.length} file(s)...`);
-    try {
-      const res = await api.uploadFiles(server.id, currentPath, files, extractOnUpload, setUploadPercent);
-      onServerUpdate(res.server);
-      onNotify(
-        `Uploaded ${res.uploaded.join(', ')}${extractOnUpload ? ' (auto-extracted ZIPs)' : ''}`
-      );
-      await loadDirectory(currentPath);
-    } catch (err) {
-      onNotify((err as Error).message, true);
-    } finally {
-      setTransferProgress(null);
-      setUploadPercent(null);
-    }
+  async function enqueueUploadItems(items: Array<{ file: File; relativePath?: string }>) {
+    if (items.length === 0) return;
+    await uploadManager.enqueueFiles(server.id, currentPath, items, extractOnUpload);
   }
 
   async function handleUploadChange(e: React.ChangeEvent<HTMLInputElement>) {
-    if (e.target.files) {
-      await uploadFileList(e.target.files);
+    if (e.target.files && e.target.files.length > 0) {
+      const items = Array.from(e.target.files).map((file) => ({ file, relativePath: file.name }));
       e.target.value = '';
+      await enqueueUploadItems(items);
+    }
+  }
+
+  async function handleFolderUploadChange(e: React.ChangeEvent<HTMLInputElement>) {
+    if (e.target.files && e.target.files.length > 0) {
+      const items = Array.from(e.target.files).map((file) => ({
+        file,
+        relativePath:
+          (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+      }));
+      e.target.value = '';
+      await enqueueUploadItems(items);
     }
   }
 
   async function handleDrop(e: React.DragEvent) {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      await uploadFileList(e.dataTransfer.files);
+    const items = await collectDroppedFiles(e.dataTransfer);
+    if (items.length > 0) {
+      await enqueueUploadItems(items);
     }
   }
 
@@ -391,6 +476,19 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       return sortAsc ? cmp : -cmp;
     });
   }, [entries, filterText, sortBy, sortAsc]);
+
+  const selectedZipPaths = useMemo(
+    () =>
+      entries
+        .filter(
+          (e) =>
+            !e.isDirectory &&
+            (e.extension.toLowerCase() === '.zip' || e.name.toLowerCase().endsWith('.zip')) &&
+            selectedPaths.includes(e.path)
+        )
+        .map((e) => e.path),
+    [entries, selectedPaths]
+  );
 
   function toggleSort(col: 'name' | 'size' | 'modified') {
     if (sortBy === col) setSortAsc((prev) => !prev);
@@ -685,7 +783,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
               onChange={(e) => setExtractOnUpload(e.target.checked)}
               className="accent-blue-500"
             />
-            <span>Auto-extract ZIP</span>
+            <span>Auto-unzip ZIP</span>
           </label>
 
           <input
@@ -693,6 +791,13 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
             type="file"
             multiple
             onChange={handleUploadChange}
+            className="hidden"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            onChange={handleFolderUploadChange}
             className="hidden"
           />
           <button
@@ -703,6 +808,15 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
           >
             <Upload className="w-3.5 h-3.5 text-blue-500" />
             <span>Upload Files / ZIP</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            title="Upload an entire folder with subfolders"
+            className="px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-950 hover:bg-zinc-200 dark:hover:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Folder className="w-3.5 h-3.5 text-amber-500" />
+            <span>Upload Folder</span>
           </button>
           <button
             type="button"
@@ -738,14 +852,100 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
       </div>
 
       {transferProgress && (
-        <div className="px-4 py-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs font-mono text-blue-600 dark:text-blue-300 space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <span>{transferProgress}</span>
-            {uploadPercent !== null && <span className="font-semibold tabular-nums">{uploadPercent}%</span>}
+        <div className="px-4 py-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs font-mono text-blue-600 dark:text-blue-300">
+          {transferProgress}
+        </div>
+      )}
+
+      {uploadJobs.length > 0 && (
+        <div className="obsidian-panel rounded-xl p-3.5 border border-blue-500/30 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+              Resumable Upload Queue ({uploadJobs.length})
+            </span>
+            <span className="font-mono text-[11px] text-zinc-500">
+              Persists across page refreshes
+            </span>
           </div>
-          {uploadPercent !== null && <div className="h-2.5 w-full rounded-full bg-blue-950/15 dark:bg-zinc-800 overflow-hidden" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadPercent}>
-            <div className="h-full rounded-full bg-blue-500 transition-[width] duration-150" style={{ width: `${uploadPercent}%` }} />
-          </div>}
+          <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+            {uploadJobs.map((job) => {
+              const pct =
+                job.fileSize > 0
+                  ? Math.min(100, Math.round((job.bytesUploaded / job.fileSize) * 100))
+                  : job.status === 'completed'
+                  ? 100
+                  : 0;
+              return (
+                <div
+                  key={job.id}
+                  className="rounded-lg bg-zinc-50 dark:bg-zinc-950/80 border border-zinc-200 dark:border-zinc-800 p-2.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="font-mono truncate">{job.relativePath}</span>
+                      <span className="text-[11px] font-mono text-zinc-500 shrink-0">
+                        ({formatBytes(job.fileSize)})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
+                      {job.status === 'uploading' && (
+                        <span className="text-blue-500 tabular-nums">
+                          {pct}% · {formatSpeed(job.speedBps)}
+                        </span>
+                      )}
+                      {job.status === 'queued' && <span className="text-zinc-500">Queued</span>}
+                      {job.status === 'assembling' && (
+                        <span className="text-amber-500">
+                          {job.extract ? 'Extracting...' : 'Finalizing...'}
+                        </span>
+                      )}
+                      {job.status === 'completed' && (
+                        <span className="text-emerald-500">Done</span>
+                      )}
+                      {job.status === 'error' && (
+                        <button
+                          type="button"
+                          onClick={() => void uploadManager.retryJob(job.id)}
+                          title={job.error || 'Retry upload'}
+                          className="inline-flex items-center gap-1 text-red-500 hover:text-red-400"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                      {job.status !== 'completed' && (
+                        <button
+                          type="button"
+                          onClick={() => void uploadManager.cancelJob(job.id)}
+                          title="Cancel upload"
+                          className="text-zinc-400 hover:text-red-500"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-[width] duration-150 ${
+                        job.status === 'error'
+                          ? 'bg-red-500'
+                          : job.status === 'completed'
+                          ? 'bg-emerald-500'
+                          : job.status === 'assembling'
+                          ? 'bg-amber-500 animate-pulse'
+                          : 'bg-blue-500'
+                      }`}
+                      style={{ width: `${job.status === 'assembling' ? 100 : pct}%` }}
+                    />
+                  </div>
+                  {job.status === 'error' && job.error && (
+                    <div className="text-[11px] text-red-500 font-mono truncate">{job.error}</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -756,6 +956,26 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
             {selectedPaths.length} item{selectedPaths.length === 1 ? '' : 's'} selected
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            {selectedZipPaths.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setUnzipModal({
+                    zipPaths: selectedZipPaths,
+                    destDir: currentPath,
+                    deleteAfter: false,
+                  })
+                }
+                className="px-3 py-1.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/35 text-emerald-500 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <PackageOpen className="w-3.5 h-3.5" />
+                <span>
+                  {selectedZipPaths.length > 1
+                    ? `Unzip ZIPs (${selectedZipPaths.length})`
+                    : 'Unzip ZIP'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleBulkDownloadZip}
@@ -915,6 +1135,80 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
         </form>
       )}
 
+      {unzipModal && (
+        <form
+          onSubmit={handleUnzipModalSubmit}
+          className="obsidian-panel border-emerald-500/40 rounded-xl p-3.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-medium">
+              <PackageOpen className="w-4 h-4 text-emerald-500" />
+              <span>
+                Unzip{' '}
+                {unzipModal.zipPaths.length === 1 ? (
+                  <span className="font-mono text-emerald-500">{unzipModal.zipPaths[0]}</span>
+                ) : (
+                  `${unzipModal.zipPaths.length} ZIP archives`
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUnzipModal(null)}
+              className="p-1 text-zinc-400 hover:text-zinc-200"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              autoFocus
+              value={unzipModal.destDir}
+              onChange={(e) => setUnzipModal({ ...unzipModal, destDir: e.target.value })}
+              placeholder="Destination folder (blank for /home/container root)"
+              className="flex-1 min-w-52 px-3 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => setUnzipModal({ ...unzipModal, destDir: currentPath })}
+              className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-900"
+            >
+              Current folder
+            </button>
+            {unzipModal.zipPaths.length === 1 && (() => {
+              const rawName = unzipModal.zipPaths[0].split('/').pop() || 'extracted';
+              const folderName = rawName.replace(/\.zip$/i, '') || 'extracted';
+              const subTarget = currentPath ? `${currentPath}/${folderName}` : folderName;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setUnzipModal({ ...unzipModal, destDir: subTarget })}
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                >
+                  /{folderName}
+                </button>
+              );
+            })()}
+            <label className="flex items-center gap-1.5 text-xs text-zinc-500 cursor-pointer px-1">
+              <input
+                type="checkbox"
+                checked={unzipModal.deleteAfter}
+                onChange={(e) => setUnzipModal({ ...unzipModal, deleteAfter: e.target.checked })}
+                className="accent-emerald-500"
+              />
+              <span>Delete .zip after</span>
+            </label>
+            <button
+              type="submit"
+              className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white whitespace-nowrap"
+            >
+              Unzip Now
+            </button>
+          </div>
+        </form>
+      )}
+
       {showHistory && (
         <div className="obsidian-panel rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between text-xs font-semibold">
@@ -1043,7 +1337,10 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
               ) : (
                 filteredEntries.map((entry) => {
                   const checked = selectedPaths.includes(entry.path);
-                  const isZip = entry.extension === '.zip' && !entry.isDirectory;
+                  const isZip =
+                    !entry.isDirectory &&
+                    (entry.extension.toLowerCase() === '.zip' ||
+                      entry.name.toLowerCase().endsWith('.zip'));
                   return (
                     <tr
                       key={entry.path}
@@ -1088,14 +1385,30 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
                       <td className="py-2.5 px-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           {isZip && (
-                            <button
-                              type="button"
-                              onClick={() => handleExtractZip(entry)}
-                              title="Extract ZIP here"
-                              className="px-2 py-1 rounded bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-500 text-[11px] font-medium whitespace-nowrap"
-                            >
-                              Extract
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleExtractZip(entry)}
+                                title="Unzip directly into current folder"
+                                className="px-2 py-1 rounded bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-500 text-[11px] font-medium whitespace-nowrap"
+                              >
+                                Unzip
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setUnzipModal({
+                                    zipPaths: [entry.path],
+                                    destDir: currentPath,
+                                    deleteAfter: false,
+                                  })
+                                }
+                                title="Unzip to specific folder..."
+                                className="p-1 text-emerald-500 hover:text-emerald-400"
+                              >
+                                <PackageOpen className="w-3.5 h-3.5" />
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"

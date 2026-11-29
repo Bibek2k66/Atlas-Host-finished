@@ -26,6 +26,7 @@ import {
   buildPlayitToml,
   createBackup,
   deleteServerWorkspace,
+  ensureWorkspaceBaseFiles,
   getDiskUsedMb,
   getPluginOrModFolder,
   getServerRoot,
@@ -42,16 +43,28 @@ import {
 } from './provisioning.ts';
 import { isAdminRole } from './security.ts';
 import { compareMcVersionsDesc, SERVERS_ROOT, store } from './store.ts';
+import {
+  ensurePlayitBinary,
+  ensureServerRuntimeInstalled,
+  getRequiredJavaMajor,
+  resolveInstalledJavaBinary,
+  resolvePlayitBinary,
+  type PreparedLaunchSpec,
+} from './minecraft-installer.ts';
 
 interface RuntimeSession {
   serverId: string;
-  mode: 'native-java' | 'node-runtime';
+  mode: 'native-java' | 'native-bedrock';
   childProcess?: ChildProcessWithoutNullStreams;
   playitProcess?: ChildProcessWithoutNullStreams;
   bootTimer?: NodeJS.Timeout;
   tickTimer?: NodeJS.Timeout;
   crashRecoveryTimer?: NodeJS.Timeout;
+  stopForceTimer?: NodeJS.Timeout;
+  stopping?: boolean;
   pendingJoinPlayer?: string | null;
+  lastProcJiffies?: number;
+  lastSampleTimeMs?: number;
   cpuPercent: number;
   ramUsedMb: number;
   tps: number;
@@ -84,6 +97,7 @@ function buildMinecraftDisconnectPacket(messageText: string): Buffer {
 class RuntimeManager {
   private sessions = new Map<string, RuntimeSession>();
   private wakeListeners = new Map<string, net.Server>();
+  private stoppingChildren = new Map<string, ChildProcessWithoutNullStreams>();
   private logs = new Map<string, ConsoleLogLine[]>();
   private listeners = new Set<(msg: WSMessage) => void>();
   private lastAutoBackupRun = new Map<string, number>();
@@ -97,9 +111,21 @@ class RuntimeManager {
   private lastCatalogSweepAt = new Date().toISOString();
   private lastCatalogFetchMs = 0;
 
+  private lastNetSample = this.readHostNetworkBytes();
+  private lastNetSampleMs = Date.now();
+
   constructor() {
     this.probeHostCapabilities();
     for (const srv of store.getServers()) {
+      if (srv.status === 'online' || srv.status === 'starting') {
+        store.updateServer(srv.id, {
+          status: 'offline',
+          onlinePlayers: 0,
+          playerNames: [],
+          startedAt: null,
+          lastOfflineAt: new Date().toISOString(),
+        });
+      }
       if (srv.status === 'hibernating' && !srv.suspended && store.getSettings().wakeOnJoinEnabled) {
         this.startWakeListener(srv);
       }
@@ -237,22 +263,16 @@ class RuntimeManager {
   }
 
   private probeHostCapabilities(): void {
-    try {
-      const out = execFileSync('java', ['-version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      const firstLine = (out || '').split('\n')[0]?.trim() || 'Java detected';
+    const javaInfo = resolveInstalledJavaBinary(21) || resolveInstalledJavaBinary(25);
+    if (javaInfo) {
       this.javaAvailable = true;
-      this.javaVersion = firstLine;
-    } catch {
+      this.javaVersion = javaInfo.version;
+    } else {
       this.javaAvailable = false;
-      this.javaVersion = null;
+      this.javaVersion = 'Auto-install OpenJDK 21/25 on boot';
     }
 
-    try {
-      execFileSync('playit', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      this.playitBinaryAvailable = true;
-    } catch {
-      this.playitBinaryAvailable = false;
-    }
+    this.playitBinaryAvailable = Boolean(resolvePlayitBinary());
   }
 
   private sampleCpuTimes(): { idle: number; total: number } {
@@ -699,9 +719,9 @@ class RuntimeManager {
       if (localIpMatch) nextPlayit.customIp = localIpMatch[1].trim() || '127.0.0.1';
       nextPlayit.enabled = true;
       nextPlayit.status = 'connected';
-      writeServerPropertiesMap(server, {
-        'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
-      });
+     writeServerPropertiesMap(server, {
+  'server-ip': '0.0.0.0',
+});
     } else {
       if (typeof opts.publicAddress === 'string') {
         nextPlayit.publicAddress = opts.publicAddress.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
@@ -733,23 +753,177 @@ class RuntimeManager {
 
     const updated = store.updateServer(serverId, { playit: nextPlayit })!;
     fs.writeFileSync(path.join(getServerRoot(serverId), 'playit.toml'), buildPlayitToml(updated), 'utf8');
-    writeServerPropertiesMap(updated, {
-      'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
-    });
+   writeServerPropertiesMap(updated, {
+  'server-ip': '0.0.0.0',
+});
 
     this.appendLog(
       serverId,
       'TUNNEL',
       'Network',
       nextPlayit.enabled
-        ? `Tunnel endpoint active: ${nextPlayit.publicAddress || nextPlayit.localTarget} -> ${nextPlayit.localTarget}`
+        ? `Tunnel configuration enabled (${nextPlayit.publicAddress || 'starting playit.gg agent...'}) -> ${nextPlayit.localTarget}`
         : 'Tunnel disabled; bound to local node interface.'
     );
     this.recordServerActivity(serverId, 'Network Tunnel Updated', server.ownerUsername, nextPlayit.publicAddress || nextPlayit.localTarget);
 
+    const activeSession = this.sessions.get(serverId);
+    if (nextPlayit.enabled && activeSession && (updated.status === 'online' || updated.status === 'starting')) {
+      void this.startPlayitTunnel(updated, activeSession);
+    } else if (!nextPlayit.enabled) {
+      this.stopPlayitTunnel(serverId);
+    }
+
     const enriched = this.enrichServer(updated);
     this.broadcast({ type: 'server:update', serverId, payload: enriched });
     return enriched;
+  }
+
+  private stopPlayitTunnel(serverId: string): void {
+    const session = this.sessions.get(serverId);
+    if (!session?.playitProcess) return;
+    const proc = session.playitProcess;
+    session.playitProcess = undefined;
+    try {
+      proc.kill('SIGTERM');
+      setTimeout(() => {
+        if (!proc.killed && proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 2500);
+    } catch {
+      // ignore
+    }
+  }
+
+  private async startPlayitTunnel(server: ServerRecord, session: RuntimeSession): Promise<void> {
+    if (!server.playit.enabled) return;
+    this.stopPlayitTunnel(server.id);
+
+    try {
+      const playitBin = await ensurePlayitBinary((msg) =>
+        this.appendLog(server.id, 'TUNNEL', 'playit.gg', msg)
+      );
+      this.playitBinaryAvailable = true;
+
+      if (this.sessions.get(server.id) !== session || session.stopping) {
+        return;
+      }
+
+      const root = getServerRoot(server.id);
+      const secretPath = path.join(root, 'playit.secret');
+      const socketPath = path.join(root, 'playit.sock');
+
+      const trimmedCode = server.playit.claimCode?.trim() || '';
+      if (/^[a-f0-9]{64}$/i.test(trimmedCode)) {
+        fs.writeFileSync(secretPath, trimmedCode, 'utf8');
+      }
+
+      const args = [
+        '--platform-docker',
+        '--secret-path',
+        secretPath,
+        '--socket-path',
+        socketPath,
+      ];
+
+      this.appendLog(
+        server.id,
+        'TUNNEL',
+        'playit.gg',
+        `Starting playit.gg agent targeting 127.0.0.1:${server.port}...`
+      );
+
+      const child = spawn(playitBin, args, {
+        cwd: root,
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      session.playitProcess = child;
+
+      const handleLine = (raw: string) => {
+        const clean = raw.replace(/\x1B\[[0-9;]*m/g, '').trim();
+        if (!clean) return;
+        this.appendLog(server.id, 'TUNNEL', 'playit.gg', clean);
+
+        const curr = store.getServerById(server.id);
+        if (!curr) return;
+
+        let changed = false;
+        const nextPlayit = { ...curr.playit };
+
+        const claimMatch = clean.match(/https?:\/\/playit\.gg\/claim\/([a-zA-Z0-9_-]+)/i);
+        if (claimMatch) {
+          if (nextPlayit.claimUrl !== claimMatch[0]) {
+            nextPlayit.claimUrl = claimMatch[0];
+            if (!nextPlayit.claimCode) {
+              nextPlayit.claimCode = claimMatch[1];
+            }
+            nextPlayit.status = nextPlayit.publicAddress ? 'connected' : 'unclaimed';
+            changed = true;
+          }
+        }
+
+        const addrMatch = clean.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:joinmc\.link|at\.ply\.gg)(?::\d+)?)\b/i);
+        if (addrMatch) {
+          if (nextPlayit.publicAddress !== addrMatch[1] || nextPlayit.status !== 'connected') {
+            nextPlayit.publicAddress = addrMatch[1];
+            nextPlayit.status = 'connected';
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          nextPlayit.lastUpdatedAt = new Date().toISOString();
+          const updatedSrv = store.updateServer(server.id, { playit: nextPlayit });
+          if (updatedSrv) {
+            this.broadcast({
+              type: 'server:update',
+              serverId: server.id,
+              payload: this.enrichServer(updatedSrv),
+            });
+          }
+        }
+      };
+
+      let outBuf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        outBuf += chunk.toString('utf8');
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() ?? '';
+        for (const l of lines) handleLine(l);
+      });
+
+      let errBuf = '';
+      child.stderr.on('data', (chunk: Buffer) => {
+        errBuf += chunk.toString('utf8');
+        const lines = errBuf.split(/\r?\n/);
+        errBuf = lines.pop() ?? '';
+        for (const l of lines) handleLine(l);
+      });
+
+      child.on('exit', (code) => {
+        if (outBuf.trim()) handleLine(outBuf);
+        if (errBuf.trim()) handleLine(errBuf);
+        if (session.playitProcess === child) {
+          session.playitProcess = undefined;
+        }
+        if (!session.stopping) {
+          this.appendLog(server.id, 'WARN', 'playit.gg', `Tunnel agent exited (code=${code ?? 'null'})`);
+        }
+      });
+    } catch (err) {
+      this.appendLog(
+        server.id,
+        'WARN',
+        'playit.gg',
+        `Unable to start playit.gg agent: ${(err as Error).message}`
+      );
+    }
   }
 
   private startWakeListener(server: ServerRecord): void {
@@ -883,56 +1057,155 @@ class RuntimeManager {
     }
     this.recordServerActivity(serverId, `Server Start (${reason})`, actor, `${updated.software} ${updated.version}`);
 
-    const root = getServerRoot(serverId);
-    const jarName = `${updated.software.toLowerCase()}-${updated.version}.jar`;
-    const jarPath = path.join(root, jarName);
-    const genericJar = path.join(root, 'server.jar');
-    const runnableJar = fs.existsSync(jarPath) ? jarPath : fs.existsSync(genericJar) ? genericJar : null;
+    this.appendLog(
+      serverId,
+      'SYSTEM',
+      store.getSettings().panelName,
+      `Preparing real ${updated.software} ${updated.version} (${updated.edition}) server on port ${updated.port}...`
+    );
 
-    if (this.javaAvailable && runnableJar && updated.edition !== 'bedrock') {
-      this.launchNativeJavaServer(updated, runnableJar, pendingJoinPlayer);
-    } else {
-      this.launchNodeRuntimeServer(updated, pendingJoinPlayer);
-    }
+    const session: RuntimeSession = {
+      serverId,
+      mode: updated.edition === 'bedrock' ? 'native-bedrock' : 'native-java',
+      pendingJoinPlayer: pendingJoinPlayer || null,
+      cpuPercent: 0,
+      ramUsedMb: 0,
+      tps: 20.0,
+      mspt: 0,
+      netRxBps: 0,
+      netTxBps: 0,
+    };
+    this.sessions.set(serverId, session);
+
+    void this.prepareAndLaunchRealServer(updated, session);
 
     return this.enrichServer(store.getServerById(serverId)!);
   }
 
-  private launchNativeJavaServer(
+  private async prepareAndLaunchRealServer(server: ServerRecord, session: RuntimeSession): Promise<void> {
+    try {
+      const stoppingChild = this.stoppingChildren.get(server.id);
+      if (stoppingChild && stoppingChild.exitCode === null && !stoppingChild.killed) {
+        this.appendLog(server.id, 'SYSTEM', 'Daemon', 'Waiting for previous Minecraft process to finish saving and exit...');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 13000);
+          stoppingChild.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+
+      const spec = await ensureServerRuntimeInstalled(server, (msg) => {
+        this.appendLog(server.id, 'SYSTEM', 'Installer', msg);
+      });
+
+      const curr = store.getServerById(server.id);
+      if (!curr || curr.status !== 'starting' || this.sessions.get(server.id) !== session || session.stopping) {
+        return;
+      }
+
+      if (spec.javaBin) {
+        this.javaAvailable = true;
+        const requiredJava = getRequiredJavaMajor(curr.version);
+        this.javaVersion = resolveInstalledJavaBinary(requiredJava)?.version || `OpenJDK ${requiredJava}`;
+      }
+
+      // Restore any missing base directories/files (e.g. if user wiped folder and uploaded custom jar)
+      ensureWorkspaceBaseFiles(curr);
+
+      const root = getServerRoot(server.id);
+      fs.writeFileSync(
+        path.join(root, 'eula.txt'),
+        `#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\n#${new Date().toISOString()}\neula=true\n`,
+        'utf8'
+      );
+
+     
+const props = readServerPropertiesMap(server.id);
+
+writeServerPropertiesMap(curr, {
+  'server-port': String(curr.port),
+  'server-ip': '0.0.0.0',
+});
+
+
+      if (curr.playit.enabled) {
+        void this.startPlayitTunnel(curr, session);
+      }
+
+      this.spawnRealMinecraftProcess(curr, spec, session);
+    } catch (err) {
+      const errMsg = (err as Error).message || 'Failed to prepare Minecraft server runtime';
+      this.appendLog(server.id, 'ERROR', 'Daemon', errMsg);
+      this.cleanupSession(server.id);
+      const stopped = store.updateServer(server.id, {
+        status: 'offline',
+        onlinePlayers: 0,
+        playerNames: [],
+        startedAt: null,
+        lastOfflineAt: new Date().toISOString(),
+      });
+      if (stopped) {
+        this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(stopped) });
+      }
+    }
+  }
+
+  private spawnRealMinecraftProcess(
     server: ServerRecord,
-    jarPath: string,
-    pendingJoinPlayer?: string
+    spec: PreparedLaunchSpec,
+    session: RuntimeSession
   ): void {
     const root = getServerRoot(server.id);
-    const flags = (server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb)).split(/\s+/);
-    const args = [...flags, '-jar', path.basename(jarPath), 'nogui'];
+    let command: string;
+    let args: string[];
+    let env: NodeJS.ProcessEnv = { ...process.env };
 
-    this.appendLog(server.id, 'SYSTEM', 'Daemon', `Executing native JVM: java ${args.join(' ')}`);
+    if (spec.launchKind === 'bedrock') {
+      command = './bedrock_server';
+      args = [];
+      env = { ...env, LD_LIBRARY_PATH: root };
+      this.appendLog(server.id, 'SYSTEM', 'Daemon', `Executing Bedrock Dedicated Server on UDP :${server.port}`);
+    } else {
+      const javaBin = spec.javaBin || 'java';
+      const rawFlags = (server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb))
+        .split(/\s+/)
+        .filter(Boolean);
+      if (spec.launchKind === 'unix_args' && spec.unixArgsFile) {
+        args = [...rawFlags, `@${spec.unixArgsFile}`, 'nogui'];
+      } else {
+        args = [...rawFlags, '-jar', spec.jarFile || 'server.jar', 'nogui'];
+      }
+      command = javaBin;
+      this.appendLog(server.id, 'SYSTEM', 'Daemon', `Executing real JVM: ${path.basename(javaBin)} ${args.join(' ')}`);
+    }
 
-    const child = spawn('java', args, { cwd: root });
-    const session: RuntimeSession = {
-      serverId: server.id,
-      mode: 'native-java',
-      childProcess: child,
-      pendingJoinPlayer: pendingJoinPlayer || null,
-      cpuPercent: 18.4,
-      ramUsedMb: 920,
-      tps: 20.0,
-      mspt: 14.2,
-      netRxBps: 14200,
-      netTxBps: 29400,
-    };
-    this.sessions.set(server.id, session);
+    const child = spawn(command, args, { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    session.childProcess = child;
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        this.appendLog(server.id, 'INFO', server.software, line);
-        if (line.includes('Done (') && line.includes(')! For help')) {
+    const handleOutputLine = (rawLine: string, defaultLevel: ConsoleLogLine['level']) => {
+      const line = rawLine.trimEnd();
+      if (!line.trim()) return;
+
+      const level: ConsoleLogLine['level'] =
+        /\bERROR\b|Exception|FATAL/i.test(line)
+          ? 'ERROR'
+          : /\bWARN\b/i.test(line)
+            ? 'WARN'
+            : defaultLevel;
+      this.appendLog(server.id, level, server.software, line);
+
+      const isJavaDone = line.includes('Done (') && line.includes(')! For help');
+      const isBedrockDone = line.includes('Server started.');
+      if (isJavaDone || isBedrockDone) {
+        const current = store.getServerById(server.id);
+        if (current && current.status !== 'online') {
           const online = store.updateServer(server.id, {
             status: 'online',
             startedAt: new Date().toISOString(),
             lastPlayerActivityAt: new Date().toISOString(),
+            lastOfflineAt: null,
             hibernatedAt: null,
           });
           if (online) {
@@ -941,37 +1214,98 @@ class RuntimeManager {
               userId: online.ownerId,
               type: 'server_online',
               title: `${online.name} is Online`,
-              message: `${online.software} ${online.version} finished booting on port ${online.port}.`,
+              message: `${online.software} ${online.version} is live on port ${online.port}.`,
               serverId: online.id,
             });
           }
-          continue;
         }
-        const joinMatch = line.match(/:\s+([a-zA-Z0-9_]{1,16}) joined the game/);
-        if (joinMatch) {
-          this.joinServer(server.id, joinMatch[1]);
-          continue;
+        return;
+      }
+
+      const javaJoin = line.match(/:\s+([a-zA-Z0-9_]{1,16})(?:\[.*\])?\s+joined the game/);
+      const bedrockJoin = line.match(/Player connected:\s+([^,\s]+)/);
+      const joinedName = javaJoin?.[1] || bedrockJoin?.[1];
+      if (joinedName) {
+        const srv = store.getServerById(server.id);
+        if (srv && !srv.playerNames.includes(joinedName)) {
+          const nextNames = [...srv.playerNames, joinedName];
+          const patch = this.appendPlayerHistory(srv, joinedName, crypto.randomUUID(), 'join', 'Joined Minecraft server');
+          const updatedSrv = store.updateServer(server.id, {
+            playerNames: nextNames,
+            onlinePlayers: nextNames.length,
+            lastPlayerActivityAt: new Date().toISOString(),
+            ...patch,
+          })!;
+          this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(updatedSrv) });
         }
-        const leaveMatch = line.match(/:\s+([a-zA-Z0-9_]{1,16}) left the game/);
-        if (leaveMatch) {
-          this.leaveServer(server.id, leaveMatch[1]);
+        return;
+      }
+
+      const javaLeave = line.match(/:\s+([a-zA-Z0-9_]{1,16})\s+left the game/);
+      const bedrockLeave = line.match(/Player disconnected:\s+([^,\s]+)/);
+      const leftName = javaLeave?.[1] || bedrockLeave?.[1];
+      if (leftName) {
+        const srv = store.getServerById(server.id);
+        if (srv) {
+          const nextNames = srv.playerNames.filter((p) => p !== leftName);
+          const patch = this.appendPlayerHistory(srv, leftName, crypto.randomUUID(), 'leave', 'Left Minecraft server');
+          const updatedSrv = store.updateServer(server.id, {
+            playerNames: nextNames,
+            onlinePlayers: nextNames.length,
+            lastPlayerActivityAt: new Date().toISOString(),
+            ...patch,
+          })!;
+          this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(updatedSrv) });
         }
       }
+    };
+
+    let stdoutBuf = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) handleOutputLine(line, 'INFO');
     });
 
+    let stderrBuf = '';
     child.stderr.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        if (line.trim()) this.appendLog(server.id, 'WARN', server.software, line);
+      stderrBuf += chunk.toString('utf8');
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? '';
+      for (const line of lines) handleOutputLine(line, 'WARN');
+    });
+
+    child.on('error', (err) => {
+      this.appendLog(server.id, 'ERROR', 'Daemon', `Process spawn error: ${err.message}`);
+      this.cleanupSession(server.id);
+      const stopped = store.updateServer(server.id, {
+        status: 'crashed',
+        onlinePlayers: 0,
+        playerNames: [],
+        startedAt: null,
+        lastOfflineAt: new Date().toISOString(),
+      });
+      if (stopped) {
+        this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(stopped) });
       }
     });
 
-    child.on('exit', (code) => {
-      this.appendLog(server.id, code && code !== 0 ? 'CRASH' : 'SYSTEM', 'Daemon', `JVM exited with code ${code ?? 0}`);
+    child.on('exit', (code, signal) => {
+      if (stdoutBuf.trim()) handleOutputLine(stdoutBuf, 'INFO');
+      if (stderrBuf.trim()) handleOutputLine(stderrBuf, 'WARN');
+      const wasStopping = Boolean(session.stopping);
+      this.appendLog(
+        server.id,
+        code && code !== 0 && !wasStopping ? 'CRASH' : 'SYSTEM',
+        'Daemon',
+        `Minecraft process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`
+      );
       this.cleanupSession(server.id);
       const curr = store.getServerById(server.id);
       if (curr && curr.status !== 'hibernating' && curr.status !== 'offline') {
-        if (code && code !== 0) {
-          this.triggerCrash(server.id, `Unexpected JVM exit code ${code}`);
+        if (code && code !== 0 && !wasStopping) {
+          this.triggerCrash(server.id, `Minecraft process exited unexpectedly with code ${code}`);
         } else {
           const stopped = store.updateServer(server.id, {
             status: 'offline',
@@ -986,128 +1320,6 @@ class RuntimeManager {
     });
   }
 
-  private launchNodeRuntimeServer(server: ServerRecord, pendingJoinPlayer?: string): void {
-    const settings = store.getSettings();
-    const props = readServerPropertiesMap(server.id);
-    const pluginsOrMods = listPluginsOrMods(server.id, server.software).filter((p) => p.enabled);
-    const flags = server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb);
-    const pkgLabel = isModLoaderSoftware(server.software) ? 'mods' : 'plugins';
-
-    const session: RuntimeSession = {
-      serverId: server.id,
-      mode: 'node-runtime',
-      pendingJoinPlayer: pendingJoinPlayer || null,
-      cpuPercent: 22.0,
-      ramUsedMb: 720,
-      tps: 20.0,
-      mspt: 12.0,
-      netRxBps: 12000,
-      netTxBps: 24000,
-    };
-    this.sessions.set(server.id, session);
-
-    const bootSteps: Array<{ delay: number; level: ConsoleLogLine['level']; source: string; msg: string }> = [
-      {
-        delay: 120,
-        level: 'SYSTEM',
-        source: settings.nodeName,
-        msg: `Allocating ${server.ramLimitMb} MB RAM, ${server.cpuCores} vCore CPU, ${server.diskLimitMb} MB Disk on ${server.nodeId}`,
-      },
-      {
-        delay: 350,
-        level: 'SYSTEM',
-        source: 'Startup',
-        msg:
-          server.edition === 'bedrock'
-            ? `Launching Bedrock Dedicated Server ${server.version} (UDP :${server.port})`
-            : `Launching ${server.software} ${server.version} (${server.jvmPreset.toUpperCase()} -> ${flags.split(' ').slice(0, 3).join(' ')}...)`,
-      },
-      {
-        delay: 650,
-        level: 'INFO',
-        source: server.software,
-        msg: `Loaded server.properties (gamemode=${props.gamemode || 'survival'}, difficulty=${props.difficulty || 'normal'}, bind=${props['server-ip'] || '0.0.0.0'}:${server.port})`,
-      },
-      {
-        delay: 1000,
-        level: 'INFO',
-        source: server.software,
-        msg:
-          pluginsOrMods.length > 0
-            ? `Loaded ${pluginsOrMods.length} ${pkgLabel}: ${pluginsOrMods.map((p) => p.name).join(', ')}`
-            : `No active ${pkgLabel} detected in /${getPluginOrModFolder(server.software)}`,
-      },
-      {
-        delay: 1400,
-        level: 'INFO',
-        source: server.software,
-        msg: `Preparing level "${props['level-name'] || 'world'}" — spawn chunks 100%`,
-      },
-      {
-        delay: 1750,
-        level: 'TUNNEL',
-        source: 'Network',
-        msg: server.playit.enabled && server.playit.publicAddress
-          ? `Tunnel active: ${server.playit.publicAddress} -> ${server.playit.localTarget}`
-          : `Bound endpoint ${server.playit.localTarget}`,
-      },
-      {
-        delay: 2000,
-        level: 'INFO',
-        source: server.software,
-        msg: `Done (1.92s)! For help, type "help" — CrashGuard & ${settings.hibernationHours}h hibernation watchdog active.`,
-      },
-    ];
-
-    let stepIndex = 0;
-    const runNextStep = () => {
-      const curr = store.getServerById(server.id);
-      if (!curr || curr.status !== 'starting') return;
-
-      const step = bootSteps[stepIndex];
-      if (!step) return;
-      this.appendLog(server.id, step.level, step.source, step.msg);
-      session.ramUsedMb = Math.min(server.ramLimitMb - 256, 720 + stepIndex * 125);
-      session.cpuPercent = Number((15 + Math.random() * 12).toFixed(1));
-
-      stepIndex += 1;
-      if (stepIndex < bootSteps.length) {
-        const nextDelay = bootSteps[stepIndex].delay - step.delay;
-        session.bootTimer = setTimeout(runNextStep, Math.max(120, nextDelay));
-      } else {
-        const joinPlayer = session.pendingJoinPlayer;
-        session.pendingJoinPlayer = null;
-        const nextPlayers = joinPlayer ? [joinPlayer] : [];
-        const online = store.updateServer(server.id, {
-          status: 'online',
-          onlinePlayers: nextPlayers.length,
-          playerNames: nextPlayers,
-          startedAt: new Date().toISOString(),
-          lastPlayerActivityAt: new Date().toISOString(),
-          lastOfflineAt: null,
-          hibernatedAt: null,
-        })!;
-        session.ramUsedMb = 1180 + pluginsOrMods.length * 130 + nextPlayers.length * 175;
-        session.cpuPercent = Number((3.4 + pluginsOrMods.length * 0.6 + nextPlayers.length * 4.0).toFixed(1));
-        session.tps = 20.0;
-        session.mspt = 11.4;
-        if (joinPlayer) {
-          this.appendLog(server.id, 'INFO', server.software, `${joinPlayer} joined the game`);
-        }
-        this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(online) });
-        this.emitUserNotification({
-          userId: online.ownerId,
-          type: 'server_online',
-          title: `${online.name} is Online`,
-          message: `${online.software} ${online.version} booted cleanly on port ${online.port}.`,
-          serverId: online.id,
-        });
-      }
-    };
-
-    session.bootTimer = setTimeout(runNextStep, bootSteps[0].delay);
-  }
-
   public stopServer(
     serverId: string,
     hibernate: boolean = false,
@@ -1120,15 +1332,42 @@ class RuntimeManager {
     this.stopWakeListener(serverId);
 
     const session = this.sessions.get(serverId);
-    if (session?.childProcess && session.mode === 'native-java') {
+    if (session) {
+      session.stopping = true;
+    }
+    if (session?.childProcess && !session.childProcess.killed && session.childProcess.exitCode === null) {
+      const child = session.childProcess;
+      this.stoppingChildren.set(serverId, child);
+      child.once('exit', () => {
+        if (this.stoppingChildren.get(serverId) === child) {
+          this.stoppingChildren.delete(serverId);
+        }
+      });
       try {
         if (forceKill) {
-          session.childProcess.kill('SIGKILL');
+          child.kill('SIGKILL');
         } else {
-          session.childProcess.stdin.write('save-all\nstop\n');
+          if (server.edition === 'bedrock') {
+            child.stdin.write('stop\n');
+          } else {
+            child.stdin.write('save-all\nstop\n');
+          }
+          setTimeout(() => {
+            if (!child.killed && child.exitCode === null) {
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                // ignore
+              }
+            }
+          }, 12000);
         }
       } catch {
-        session.childProcess.kill('SIGKILL');
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -1144,7 +1383,7 @@ class RuntimeManager {
         ? 'Force-killed server process immediately (SIGKILL). Unsaved chunks may be rolled back.'
         : hibernate
           ? `Saving chunks... Server entered Hibernation after ${hours}h idle.`
-          : 'Saving chunks for level "world"... Server stopped cleanly.'
+          : 'Saving chunks for level "world"... Stopping Minecraft server.'
     );
 
     const nowIso = new Date().toISOString();
@@ -1401,6 +1640,10 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     const cleanName = playerName.trim();
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && server.status === 'online') {
+      session.childProcess.stdin.write(`kick ${cleanName} ${reason}\n`);
+    }
     const nextNames = server.playerNames.filter((p) => p.toLowerCase() !== cleanName.toLowerCase());
     const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
     const uuid = existing?.uuid || crypto.randomUUID();
@@ -1421,6 +1664,10 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     const cleanName = playerName.trim();
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && server.status === 'online') {
+      session.childProcess.stdin.write(`ban ${cleanName} ${reason}\n`);
+    }
     const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
     const uuid = existing?.uuid || crypto.randomUUID();
 
@@ -1448,6 +1695,10 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     const cleanName = playerName.trim();
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && server.status === 'online') {
+      session.childProcess.stdin.write(`pardon ${cleanName}\n`);
+    }
     const bans = readBannedPlayers(serverId).filter((b) => b.name.toLowerCase() !== cleanName.toLowerCase());
     writeBannedPlayers(serverId, bans, server.diskLimitMb);
     const uuid = crypto.randomUUID();
@@ -1464,6 +1715,10 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     const cleanName = playerName.trim();
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && server.status === 'online') {
+      session.childProcess.stdin.write(`whitelist ${add ? 'add' : 'remove'} ${cleanName}\n`);
+    }
     let wl = readWhitelist(serverId);
     const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
     const uuid = existing?.uuid || crypto.randomUUID();
@@ -1493,6 +1748,10 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     const cleanName = playerName.trim();
+    const session = this.sessions.get(serverId);
+    if (session?.childProcess && server.status === 'online') {
+      session.childProcess.stdin.write(`${grant ? 'op' : 'deop'} ${cleanName}\n`);
+    }
     let ops = readOps(serverId);
     const existing = server.knownPlayers.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
     const uuid = existing?.uuid || crypto.randomUUID();
@@ -1524,7 +1783,7 @@ class RuntimeManager {
 
     this.stopWakeListener(serverId);
     const session = this.sessions.get(serverId);
-    if (session?.childProcess && session.mode === 'native-java') {
+    if (session?.childProcess) {
       try {
         session.childProcess.kill('SIGKILL');
       } catch {
@@ -1548,7 +1807,7 @@ class RuntimeManager {
     for (const srv of [...store.getServers()]) {
       this.stopWakeListener(srv.id);
       const session = this.sessions.get(srv.id);
-      if (session?.childProcess && session.mode === 'native-java') {
+      if (session?.childProcess) {
         try {
           session.childProcess.kill('SIGKILL');
         } catch {
@@ -1586,98 +1845,42 @@ class RuntimeManager {
     this.appendLog(serverId, 'SYSTEM', 'Console', `> ${cmd}`);
 
     const session = this.sessions.get(serverId);
-    if (session?.childProcess && session.mode === 'native-java') {
+    if (session?.childProcess && session.childProcess.stdin.writable) {
       session.childProcess.stdin.write(`${cmd}\n`);
       return;
     }
 
-    const parts = cmd.split(/\s+/);
-    const verb = parts[0].toLowerCase().replace(/^\//, '');
-    const args = parts.slice(1);
+    throw new Error('Minecraft server process is still initializing — wait for JVM/server startup to attach stdin');
+  }
 
-    if (verb === 'stop') {
-      this.stopServer(serverId, false, false, 'console');
-      return;
+  private sampleProcessMetrics(pid: number, session: RuntimeSession, ramLimitMb: number): void {
+    try {
+      const statusText = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+      const rssMatch = statusText.match(/VmRSS:\s+(\d+)\s+kB/);
+      if (rssMatch) {
+        session.ramUsedMb = Math.min(ramLimitMb, Math.round(Number(rssMatch[1]) / 1024));
+      }
+      const statText = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const rparen = statText.lastIndexOf(')');
+      if (rparen !== -1) {
+        const fields = statText.slice(rparen + 2).trim().split(/\s+/);
+        const utime = Number(fields[11]) || 0;
+        const stime = Number(fields[12]) || 0;
+        const totalJiffies = utime + stime;
+        const now = Date.now();
+        if (session.lastProcJiffies !== undefined && session.lastSampleTimeMs !== undefined) {
+          const dtSec = Math.max(0.1, (now - session.lastSampleTimeMs) / 1000);
+          const dj = Math.max(0, totalJiffies - session.lastProcJiffies);
+          // Linux USER_HZ is typically 100 ticks/sec
+          const cpuPct = (dj / 100 / dtSec) * 100;
+          session.cpuPercent = Number(Math.min(100, cpuPct).toFixed(1));
+        }
+        session.lastProcJiffies = totalJiffies;
+        session.lastSampleTimeMs = now;
+      }
+    } catch {
+      // Process may have exited
     }
-    if (verb === 'restart') {
-      this.restartServer(serverId, 'console');
-      return;
-    }
-    if (verb === 'help') {
-      this.appendLog(
-        serverId,
-        'INFO',
-        server.software,
-        'Commands: help, list, tps, plugins, mods, say <msg>, op <player>, deop <player>, kick <player>, ban <player>, save-all, playit, stop, restart'
-      );
-      return;
-    }
-    if (verb === 'list') {
-      this.appendLog(
-        serverId,
-        'INFO',
-        server.software,
-        `Players (${server.onlinePlayers}/${server.maxPlayers}): ${server.playerNames.join(', ') || '(none)'}`
-      );
-      return;
-    }
-    if (verb === 'tps') {
-      const tps = session?.tps ?? 20.0;
-      const mspt = session?.mspt ?? 12.0;
-      this.appendLog(
-        serverId,
-        'INFO',
-        server.software,
-        `TPS: ${tps.toFixed(2)} | MSPT: ${mspt.toFixed(1)}ms | RAM: ${session?.ramUsedMb ?? 1220}/${server.ramLimitMb} MB`
-      );
-      return;
-    }
-    if (verb === 'plugins' || verb === 'pl' || verb === 'mods') {
-      const items = listPluginsOrMods(serverId, server.software);
-      const enabled = items.filter((i) => i.enabled).map((i) => i.name);
-      this.appendLog(
-        serverId,
-        'INFO',
-        server.software,
-        `${isModLoaderSoftware(server.software) ? 'Mods' : 'Plugins'} (${enabled.length}): ${enabled.join(', ') || 'None'}`
-      );
-      return;
-    }
-    if (verb === 'say') {
-      this.appendLog(serverId, 'INFO', 'Server', `[Server] ${args.join(' ') || '...'}`);
-      return;
-    }
-    if (verb === 'save-all') {
-      this.appendLog(serverId, 'INFO', server.software, 'Saved the game (world & playerdata flushed to disk)');
-      return;
-    }
-    if (verb === 'op' && args[0]) {
-      this.setOpPlayer(serverId, args[0], true, 'console');
-      return;
-    }
-    if (verb === 'deop' && args[0]) {
-      this.setOpPlayer(serverId, args[0], false, 'console');
-      return;
-    }
-    if (verb === 'kick' && args[0]) {
-      this.kickPlayer(serverId, args[0], args.slice(1).join(' ') || 'Kicked from console', 'console');
-      return;
-    }
-    if (verb === 'ban' && args[0]) {
-      this.banPlayer(serverId, args[0], args.slice(1).join(' ') || 'Banned from console', 'console');
-      return;
-    }
-    if (verb === 'playit') {
-      this.appendLog(
-        serverId,
-        'TUNNEL',
-        'playit.gg',
-        `Status: ${server.playit.status.toUpperCase()} | Endpoint: ${server.playit.publicAddress || '(unconfigured)'} -> ${server.playit.localTarget}`
-      );
-      return;
-    }
-
-    this.appendLog(serverId, 'INFO', server.software, `Executed command "${cmd}"`);
   }
 
   private cleanupSession(serverId: string): void {
@@ -1686,6 +1889,7 @@ class RuntimeManager {
     if (existing.bootTimer) clearTimeout(existing.bootTimer);
     if (existing.tickTimer) clearInterval(existing.tickTimer);
     if (existing.crashRecoveryTimer) clearTimeout(existing.crashRecoveryTimer);
+    if (existing.stopForceTimer) clearTimeout(existing.stopForceTimer);
     if (existing.playitProcess) {
       try {
         existing.playitProcess.kill('SIGTERM');
@@ -1802,25 +2006,28 @@ class RuntimeManager {
   private updateTelemetryAndWatchdog(): void {
     this.computeHostCpuPercent();
     const now = Date.now();
+    const nextNet = this.readHostNetworkBytes();
+    const netDtSec = Math.max(0.5, (now - this.lastNetSampleMs) / 1000);
+    const rxBps = Math.max(0, Math.round((nextNet.rxBytes - this.lastNetSample.rxBytes) / netDtSec));
+    const txBps = Math.max(0, Math.round((nextNet.txBytes - this.lastNetSample.txBytes) / netDtSec));
+    this.lastNetSample = nextNet;
+    this.lastNetSampleMs = now;
+
     const thresholdMs = this.getHibernationThresholdMs();
     const deleteThresholdMs = this.getHibernationDeleteThresholdMs();
 
     for (const server of [...store.getServers()]) {
-      if (server.status === 'online') {
+      if (server.status === 'online' || server.status === 'starting') {
         const session = this.sessions.get(server.id);
-        if (session) {
-          const baseRam = 1180 + server.onlinePlayers * 175;
-          const jitterRam = Math.round((Math.random() - 0.5) * 28);
-          session.ramUsedMb = Math.min(server.ramLimitMb - 128, Math.max(512, baseRam + jitterRam));
-          const baseCpu = 3.0 + server.onlinePlayers * 4.2 + Math.random() * 2.1;
-          session.cpuPercent = Number(Math.min(100, baseCpu).toFixed(1));
-          session.tps = Number((19.86 + Math.random() * 0.14).toFixed(2));
-          session.mspt = Number((10.5 + server.onlinePlayers * 1.4 + Math.random() * 2.2).toFixed(1));
-          session.netRxBps = Math.round(8000 + server.onlinePlayers * 14500 + Math.random() * 4000);
-          session.netTxBps = Math.round(16000 + server.onlinePlayers * 32000 + Math.random() * 8000);
+        if (session?.childProcess?.pid) {
+          this.sampleProcessMetrics(session.childProcess.pid, session, server.ramLimitMb);
+          session.netRxBps = rxBps;
+          session.netTxBps = txBps;
+          session.tps = 20.0;
+          session.mspt = Number(Math.max(1.0, (session.cpuPercent / 100) * 50).toFixed(1));
         }
 
-        if (server.onlinePlayers === 0) {
+        if (server.status === 'online' && server.onlinePlayers === 0) {
           const idleMs = now - new Date(server.lastPlayerActivityAt).getTime();
           if (idleMs >= thresholdMs) {
             this.stopServer(server.id, true, false, 'Watchdog');

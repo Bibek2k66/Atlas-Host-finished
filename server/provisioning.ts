@@ -1,4 +1,4 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -35,33 +35,28 @@ export function buildJvmFlags(preset: JvmPreset, ramMb: number): string {
   const heapMb = Math.max(1024, ramMb - 512);
   if (preset === 'zgc') {
     return [
-      `-Xms${heapMb}M`,
+      '-Xms512M',
       `-Xmx${heapMb}M`,
       '-XX:+UseZGC',
-      '-XX:+ZGenerational',
-      '-XX:+AlwaysPreTouch',
-      '-XX:ActiveProcessorCount=2',
       '-Dusing.aikars.flags=https://mcflags.emc.gs',
     ].join(' ');
   }
   if (preset === 'balanced') {
     return [
-      '-Xms1024M',
+      '-Xms512M',
       `-Xmx${heapMb}M`,
       '-XX:+UseG1GC',
       '-XX:MaxGCPauseMillis=100',
-      '-XX:ActiveProcessorCount=2',
     ].join(' ');
   }
   return [
-    `-Xms${heapMb}M`,
+    '-Xms512M',
     `-Xmx${heapMb}M`,
     '-XX:+UseG1GC',
     '-XX:+ParallelRefProcEnabled',
     '-XX:MaxGCPauseMillis=200',
     '-XX:+UnlockExperimentalVMOptions',
     '-XX:+DisableExplicitGC',
-    '-XX:+AlwaysPreTouch',
     '-XX:G1NewSizePercent=30',
     '-XX:G1MaxNewSizePercent=40',
     '-XX:G1HeapRegionSize=8M',
@@ -69,7 +64,6 @@ export function buildJvmFlags(preset: JvmPreset, ramMb: number): string {
     '-XX:G1HeapWastePercent=5',
     '-XX:G1MixedGCCountTarget=4',
     '-XX:InitiatingHeapOccupancyPercent=15',
-    '-XX:ActiveProcessorCount=2',
     '-Dusing.aikars.flags=https://mcflags.emc.gs',
   ].join(' ');
 }
@@ -101,7 +95,7 @@ export function buildDefaultProperties(server: ServerRecord): Record<string, str
   }
   return {
     'server-port': String(server.port),
-    'server-ip': server.playit.customIp || '0.0.0.0',
+    'server-ip': '0.0.0.0',
     motd: `\\u00A7b${server.name} \\u00A77| \\u00A7f${panelName} (${server.software} ${server.version})`,
     gamemode: 'survival',
     difficulty: 'normal',
@@ -180,20 +174,24 @@ export function buildPlayitToml(server: ServerRecord): string {
   ].join('\n');
 }
 
-function writeEngineConfigFiles(server: ServerRecord, root: string): void {
+function writeEngineConfigFiles(server: ServerRecord, root: string, onlyIfMissing: boolean = false): void {
   const flags = server.javaArgs?.trim() || buildJvmFlags(server.jvmPreset, server.ramLimitMb);
   const jarName = `${server.software.toLowerCase()}-${server.version}.jar`;
+  const writeIfAllowed = (filePath: string, content: string) => {
+    if (onlyIfMissing && fs.existsSync(filePath)) return;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, 'utf8');
+  };
 
   if (server.edition === 'bedrock' || server.software === 'Bedrock') {
     fs.mkdirSync(path.join(root, 'behavior_packs'), { recursive: true });
     fs.mkdirSync(path.join(root, 'resource_packs'), { recursive: true });
     fs.mkdirSync(path.join(root, 'worlds', 'Bedrock level'), { recursive: true });
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'start.sh'),
-      `#!/usr/bin/env bash\n# Auto-generated Bedrock startup script for ${server.name}\nLD_LIBRARY_PATH=. ./bedrock_server\n`,
-      'utf8'
+      `#!/usr/bin/env bash\n# Auto-generated Bedrock startup script for ${server.name}\nLD_LIBRARY_PATH=. ./bedrock_server\n`
     );
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'worlds', 'Bedrock level', 'level.dat.json'),
       JSON.stringify(
         {
@@ -206,16 +204,14 @@ function writeEngineConfigFiles(server: ServerRecord, root: string): void {
         },
         null,
         2
-      ),
-      'utf8'
+      )
     );
     return;
   }
 
-  fs.writeFileSync(
+  writeIfAllowed(
     path.join(root, 'start.sh'),
-    `#!/usr/bin/env bash\n# Auto-generated startup script for ${server.name}\njava ${flags} -jar ${jarName} nogui\n`,
-    'utf8'
+    `#!/usr/bin/env bash\n# Auto-generated startup script for ${server.name}\njava ${flags} -jar ${jarName} nogui\n`
   );
 
   if (
@@ -225,67 +221,105 @@ function writeEngineConfigFiles(server: ServerRecord, root: string): void {
     server.software === 'Bukkit' ||
     server.software === 'Folia'
   ) {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'bukkit.yml'),
-      `settings:\n  allow-end: true\n  warn-on-overload: true\n  connection-throttle: 4000\nspawn-limits:\n  monsters: 50\n  animals: 8\n  water-animals: 5\n  ambient: 5\nticks-per:\n  animal-spawns: 400\n  monster-spawns: 2\n  autosave: 6000\n`,
-      'utf8'
+      `settings:\n  allow-end: true\n  warn-on-overload: true\n  connection-throttle: 4000\nspawn-limits:\n  monsters: 50\n  animals: 8\n  water-animals: 5\n  ambient: 5\nticks-per:\n  animal-spawns: 400\n  monster-spawns: 2\n  autosave: 6000\n`
     );
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'spigot.yml'),
-      `settings:\n  save-user-cache-on-stop-only: true\n  bungeecord: false\nworld-settings:\n  default:\n    mob-spawn-range: 6\n    entity-activation-range:\n      animals: 24\n      monsters: 24\n      raiders: 48\n      misc: 12\n    merge-radius:\n      item: 3.5\n      exp: 5.0\n    hopper-transfer: 8\n    hopper-check: 3\n`,
-      'utf8'
+      `settings:\n  save-user-cache-on-stop-only: true\n  bungeecord: false\nworld-settings:\n  default:\n    mob-spawn-range: 6\n    entity-activation-range:\n      animals: 24\n      monsters: 24\n      raiders: 48\n      misc: 12\n    merge-radius:\n      item: 3.5\n      exp: 5.0\n    hopper-transfer: 8\n    hopper-check: 3\n`
     );
   }
 
   if (server.software === 'Paper' || server.software === 'Purpur' || server.software === 'Folia') {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', 'paper-global.yml'),
-      `# ${server.software} Global Configuration\n_version: 29\nchunk-loading-basic:\n  player-max-chunk-generate-rate: -1.0\n  player-max-chunk-load-rate: 100.0\n  player-max-chunk-send-rate: 75.0\npacket-limiter:\n  all-packets:\n    action: KICK\n    interval: 7.0\n    max-packet-rate: 500.0\nproxies:\n  velocity:\n    enabled: false\n`,
-      'utf8'
+      `# ${server.software} Global Configuration\n_version: 29\nchunk-loading-basic:\n  player-max-chunk-generate-rate: -1.0\n  player-max-chunk-load-rate: 100.0\n  player-max-chunk-send-rate: 75.0\npacket-limiter:\n  all-packets:\n    action: KICK\n    interval: 7.0\n    max-packet-rate: 500.0\nproxies:\n  velocity:\n    enabled: false\n`
     );
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', 'paper-world-defaults.yml'),
-      `_version: 31\nanticheat:\n  anti-xray:\n    enabled: true\n    engine-mode: 1\nchunks:\n  auto-save-interval: default\n  max-auto-save-chunks-per-tick: 8\n  prevent-moving-into-unloaded-chunks: true\nentities:\n  spawning:\n    per-player-mob-spawns: true\n`,
-      'utf8'
+      `_version: 31\nanticheat:\n  anti-xray:\n    enabled: true\n    engine-mode: 1\nchunks:\n  auto-save-interval: default\n  max-auto-save-chunks-per-tick: 8\n  prevent-moving-into-unloaded-chunks: true\nentities:\n  spawning:\n    per-player-mob-spawns: true\n`
     );
   }
 
   if (server.software === 'Folia') {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', 'folia-global.yml'),
-      `# Folia Regionized Multithreading Config\nthreading:\n  region-tick-threads: ${Math.max(2, server.cpuCores)}\n  max-tick-time-ms: 50\n`,
-      'utf8'
+      `# Folia Regionized Multithreading Config\nthreading:\n  region-tick-threads: ${Math.max(2, server.cpuCores)}\n  max-tick-time-ms: 50\n`
     );
   }
 
   if (server.software === 'Purpur') {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'purpur.yml'),
-      `# Purpur Server Configuration\nverbose: false\nconfig-version: 34\nsettings:\n  lagging-threshold: 19.0\n  use-alternate-keepalive: true\n  tps-catchup: true\nworld-settings:\n  default:\n    gameplay-mechanics:\n      entity-lifespan: 0\n`,
-      'utf8'
+      `# Purpur Server Configuration\nverbose: false\nconfig-version: 34\nsettings:\n  lagging-threshold: 19.0\n  use-alternate-keepalive: true\n  tps-catchup: true\nworld-settings:\n  default:\n    gameplay-mechanics:\n      entity-lifespan: 0\n`
     );
   }
 
   if (server.software === 'Forge' || server.software === 'NeoForge') {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', 'fml.toml'),
-      `# ${server.software} Mod Loader Configuration\nmaxThreads = ${Math.max(2, server.cpuCores)}\nversionCheck = true\ndefaultConfigPath = "defaultconfigs"\n`,
-      'utf8'
+      `# ${server.software} Mod Loader Configuration\nmaxThreads = ${Math.max(2, server.cpuCores)}\nversionCheck = true\ndefaultConfigPath = "defaultconfigs"\n`
     );
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', 'forge-common.toml'),
-      `[general]\n\tremoveErroringBlockEntities = false\n\tremoveErroringEntities = false\n\tlogCascadingWorldGeneration = false\n`,
-      'utf8'
+      `[general]\n\tremoveErroringBlockEntities = false\n\tremoveErroringEntities = false\n\tlogCascadingWorldGeneration = false\n`
     );
   }
 
   if (server.software === 'Fabric' || server.software === 'Quilt') {
-    fs.writeFileSync(
+    writeIfAllowed(
       path.join(root, 'config', `${server.software.toLowerCase()}-loader.properties`),
-      `# ${server.software} Loader Configuration\n# Add loader API & mods inside /mods\n`,
+      `# ${server.software} Loader Configuration\n# Add loader API & mods inside /mods\n`
+    );
+  }
+}
+
+export function ensureWorkspaceBaseFiles(server: ServerRecord): void {
+  const root = getServerRoot(server.id);
+  const isBedrock = server.edition === 'bedrock' || server.software === 'Bedrock';
+  const dirs = isBedrock
+    ? [root, path.join(root, 'logs'), path.join(root, 'backups'), path.join(root, 'behavior_packs'), path.join(root, 'resource_packs'), path.join(root, 'worlds')]
+    : [
+        root,
+        path.join(root, 'config'),
+        path.join(root, 'world'),
+        path.join(root, 'logs'),
+        path.join(root, 'backups'),
+        path.join(root, getPluginOrModFolder(server.software)),
+      ];
+
+  for (const dir of dirs) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  if (!fs.existsSync(path.join(root, 'eula.txt'))) {
+    fs.writeFileSync(
+      path.join(root, 'eula.txt'),
+      `#By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA).\n#${new Date().toISOString()}\neula=true\n`,
       'utf8'
     );
   }
+
+  if (!fs.existsSync(path.join(root, 'server.properties'))) {
+    const props = buildDefaultProperties(server);
+    fs.writeFileSync(path.join(root, 'server.properties'), serializeProperties(props), 'utf8');
+  }
+
+  if (!fs.existsSync(path.join(root, 'ops.json'))) {
+    fs.writeFileSync(path.join(root, 'ops.json'), '[]\n', 'utf8');
+  }
+  if (!fs.existsSync(path.join(root, 'whitelist.json'))) {
+    fs.writeFileSync(path.join(root, 'whitelist.json'), '[]\n', 'utf8');
+  }
+  if (!fs.existsSync(path.join(root, 'banned-players.json'))) {
+    fs.writeFileSync(path.join(root, 'banned-players.json'), '[]\n', 'utf8');
+  }
+  if (!fs.existsSync(path.join(root, 'playit.toml'))) {
+    fs.writeFileSync(path.join(root, 'playit.toml'), buildPlayitToml(server), 'utf8');
+  }
+
+  writeEngineConfigFiles(server, root, true);
 }
 
 export function provisionServerWorkspace(server: ServerRecord): void {
@@ -319,7 +353,7 @@ export function provisionServerWorkspace(server: ServerRecord): void {
   fs.writeFileSync(path.join(root, 'banned-players.json'), '[]\n', 'utf8');
   fs.writeFileSync(path.join(root, 'playit.toml'), buildPlayitToml(server), 'utf8');
 
-  writeEngineConfigFiles(server, root);
+  writeEngineConfigFiles(server, root, false);
 
   fs.writeFileSync(
     path.join(root, 'world', 'level.dat.json'),
@@ -358,7 +392,18 @@ export function applySoftwareSwitch(
   const root = getServerRoot(server.id);
   const nextServer: ServerRecord = { ...server, edition, software, version };
   fs.mkdirSync(path.join(root, getPluginOrModFolder(software)), { recursive: true });
-  writeEngineConfigFiles(nextServer, root);
+
+  // Remove old installed marker & jar when switching engines/versions via Software Manager
+  const markerPath = path.join(root, '.atlas-installed.json');
+  const jarPath = path.join(root, 'server.jar');
+  if (fs.existsSync(markerPath)) {
+    fs.rmSync(markerPath, { force: true });
+  }
+  if (fs.existsSync(jarPath)) {
+    fs.rmSync(jarPath, { force: true });
+  }
+
+  writeEngineConfigFiles(nextServer, root, false);
   fs.writeFileSync(path.join(root, 'playit.toml'), buildPlayitToml(nextServer), 'utf8');
 }
 
@@ -593,33 +638,88 @@ export function zipEntriesToBuffer(serverId: string, relPaths: string[]): Buffer
 const LARGE_ZIP_THRESHOLD_BYTES = 128 * 1024 * 1024;
 
 const PY_SAFE_EXTRACT_SCRIPT = `
-import os, sys, zipfile
-zip_path, dest_root, max_bytes_str = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-max_bytes = int(max_bytes_str)
+import os, shutil, stat, subprocess, sys, zipfile
+
+zip_path = sys.argv[1]
+dest_root = os.path.realpath(sys.argv[2])
+max_bytes = int(sys.argv[3])
 total_bytes = 0
 files_extracted = 0
+
+def normalize_entry(raw_name):
+    norm = raw_name.replace('\\\\', '/')
+    is_dir = norm.endswith('/')
+    parts = [p for p in norm.split('/') if p and p != '.']
+    if '..' in parts:
+        raise ValueError(f'Blocked unsafe archive path: {raw_name}')
+    return parts, is_dir
+
 with zipfile.ZipFile(zip_path, 'r') as zf:
-    for info in zf.infolist():
-        name = info.filename.replace('\\\\', '/')
-        if not name or name.startswith('/') or '..' in name.split('/'):
-            raise ValueError(f'Blocked unsafe archive path: {name}')
-        target = os.path.realpath(os.path.join(dest_root, name))
-        if target != dest_root and not target.startswith(dest_root + os.sep):
-            raise ValueError(f'Path escape attempt rejected: {name}')
-        if info.is_dir() or name.endswith('/'):
-            os.makedirs(target, exist_ok=True)
+    infos = zf.infolist()
+    # Pre-validate every entry before writing anything
+    declared_total = 0
+    for info in infos:
+        parts, _ = normalize_entry(info.filename)
+        if not parts:
             continue
-        total_bytes += info.file_size
-        if total_bytes > max_bytes:
-            raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with zf.open(info, 'r') as src, open(target, 'wb') as dst:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                dst.write(chunk)
-        files_extracted += 1
+        target = os.path.realpath(os.path.join(dest_root, *parts))
+        if target != dest_root and not target.startswith(dest_root + os.sep):
+            raise ValueError(f'Path escape attempt rejected: {info.filename}')
+        mode = info.external_attr >> 16
+        if not stat.S_ISLNK(mode) and not info.is_dir():
+            declared_total += max(0, info.file_size)
+            if declared_total > max_bytes:
+                raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
+
+    try:
+        for info in infos:
+            parts, is_dir_name = normalize_entry(info.filename)
+            if not parts:
+                continue
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                continue
+            target = os.path.realpath(os.path.join(dest_root, *parts))
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise ValueError(f'Path escape attempt rejected: {info.filename}')
+            if info.is_dir() or is_dir_name:
+                if os.path.isfile(target):
+                    os.unlink(target)
+                os.makedirs(target, exist_ok=True)
+                continue
+            if os.path.isdir(target):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.exists(target):
+                try:
+                    os.chmod(target, 0o644)
+                except OSError:
+                    pass
+            with zf.open(info, 'r') as src, open(target, 'wb') as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise ValueError('ZIP extraction aborted: exceeds allocated server storage quota')
+                    dst.write(chunk)
+            files_extracted += 1
+    except NotImplementedError:
+        unzip_bin = shutil.which('unzip')
+        if not unzip_bin:
+            raise
+        proc = subprocess.run(
+            [unzip_bin, '-o', '-qq', zip_path, '-d', dest_root],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode not in (0, 1):
+            raise ValueError(proc.stderr.strip() or 'unzip failed on archive')
+        files_extracted = sum(1 for info in infos if not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16))
+        total_bytes = declared_total
+
 print(f'{files_extracted}:{total_bytes}')
 `;
 
@@ -649,26 +749,87 @@ with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=
 print(os.path.getsize(out_zip))
 `;
 
+function parseCleanPythonZipError(rawMsg: string): string {
+  const lines = String(rawMsg || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lastLine = lines[lines.length - 1] || 'ZIP extraction failed';
+  return lastLine.replace(/^(ValueError|zipfile\.BadZipFile|NotImplementedError|OSError):\s*/i, '');
+}
+
+function parseExtractCounts(stdout: string): { filesExtracted: number; totalBytes: number } {
+  const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  const last = lines[lines.length - 1] || '0:0';
+  const [filesStr, bytesStr] = last.split(':');
+  return {
+    filesExtracted: Number(filesStr) || 0,
+    totalBytes: Number(bytesStr) || 0,
+  };
+}
+
 function extractZipFileStreamed(
   zipAbsPath: string,
   destAbs: string,
   maxExtractedBytes: number
 ): { filesExtracted: number; totalBytes: number } {
-  const zipStat = fs.statSync(zipAbsPath);
-  if (zipStat.size <= LARGE_ZIP_THRESHOLD_BYTES) {
-    const zipBuf = fs.readFileSync(zipAbsPath);
-    return extractZipBuffer(zipBuf, destAbs, maxExtractedBytes);
+  try {
+    const out = execFileSync(
+      'python3',
+      ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
+      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    );
+    return parseExtractCounts(out);
+  } catch (err) {
+    const errObj = err as { code?: string; stderr?: string; message?: string };
+    if (errObj.code === 'ENOENT') {
+      const zipStat = fs.statSync(zipAbsPath);
+      if (zipStat.size <= LARGE_ZIP_THRESHOLD_BYTES) {
+        return extractZipBuffer(fs.readFileSync(zipAbsPath), destAbs, maxExtractedBytes);
+      }
+    }
+    throw new Error(parseCleanPythonZipError(errObj.stderr || errObj.message || 'ZIP extraction failed'));
   }
-  const out = execFileSync(
-    'python3',
-    ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
-    { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
-  ).trim();
-  const [filesStr, bytesStr] = out.split(':');
-  return {
-    filesExtracted: Number(filesStr) || 0,
-    totalBytes: Number(bytesStr) || 0,
-  };
+}
+
+function extractZipFileStreamedAsync(
+  zipAbsPath: string,
+  destAbs: string,
+  maxExtractedBytes: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'python3',
+      ['-c', PY_SAFE_EXTRACT_SCRIPT, zipAbsPath, destAbs, String(Math.floor(maxExtractedBytes))],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') {
+        try {
+          resolve(extractZipBuffer(fs.readFileSync(zipAbsPath), destAbs, maxExtractedBytes));
+        } catch (fallbackErr) {
+          reject(fallbackErr);
+        }
+        return;
+      }
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve(parseExtractCounts(stdout));
+      } else {
+        reject(new Error(parseCleanPythonZipError(stderr || `ZIP extractor exited with code ${code}`)));
+      }
+    });
+  });
 }
 
 function estimateEntriesBytes(root: string, relPaths: string[]): number {
@@ -743,6 +904,26 @@ export function extractZipToServer(
   return extractZipFileStreamed(zipAbs, destAbs, remainingBytes);
 }
 
+export async function extractZipToServerAsync(
+  serverId: string,
+  zipRelPath: string,
+  destRelDir: string,
+  diskLimitMb: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  const root = getServerRoot(serverId);
+  const zipAbs = resolveConfinedPath(root, zipRelPath);
+  if (!fs.existsSync(zipAbs) || fs.statSync(zipAbs).isDirectory()) {
+    throw new Error('ZIP archive not found');
+  }
+  const destAbs = resolveConfinedPath(root, destRelDir);
+  fs.mkdirSync(destAbs, { recursive: true });
+  const remainingBytes = Math.max(
+    1024 * 1024,
+    diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
+  );
+  return extractZipFileStreamedAsync(zipAbs, destAbs, remainingBytes);
+}
+
 export function extractUploadedZipFile(
   serverId: string,
   tempZipAbsPath: string,
@@ -757,6 +938,22 @@ export function extractUploadedZipFile(
     diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
   );
   return extractZipFileStreamed(tempZipAbsPath, destAbs, remainingBytes);
+}
+
+export async function extractUploadedZipFileAsync(
+  serverId: string,
+  tempZipAbsPath: string,
+  destRelDir: string,
+  diskLimitMb: number
+): Promise<{ filesExtracted: number; totalBytes: number }> {
+  const root = getServerRoot(serverId);
+  const destAbs = resolveConfinedPath(root, destRelDir);
+  fs.mkdirSync(destAbs, { recursive: true });
+  const remainingBytes = Math.max(
+    1024 * 1024,
+    diskLimitMb * 1024 * 1024 - calculateDirectoryBytes(root)
+  );
+  return extractZipFileStreamedAsync(tempZipAbsPath, destAbs, remainingBytes);
 }
 
 export function extractUploadedZipBuffer(

@@ -43,6 +43,7 @@ export function getAuthToken(): string | null {
 
 async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
@@ -52,6 +53,7 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
 
   const res = await fetch(url, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
@@ -68,13 +70,14 @@ export async function downloadWithAuth(
   options: RequestInit = {}
 ): Promise<void> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, credentials: 'include', headers });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error || `Download failed (${res.status})`);
@@ -174,7 +177,7 @@ export const api = {
       body: JSON.stringify({ idToken }),
     }),
   logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  me: () => apiRequest<{ user: UserPublic }>('/api/auth/me'),
+  me: () => apiRequest<{ user: UserPublic; wsToken?: string }>('/api/auth/me'),
   changeCredentials: (payload: {
     currentPassword: string;
     newUsername?: string;
@@ -271,7 +274,7 @@ export const api = {
 
   powerAction: (
     id: string,
-    action: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill' | 'simulate-crash'
+    action: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill'
   ) =>
     apiRequest<{ server: ServerWithMetrics }>(`/api/servers/${id}/power`, {
       method: 'POST',
@@ -330,7 +333,7 @@ export const api = {
   playerAction: (
     id: string,
     payload: {
-      action: 'join' | 'leave' | 'kick' | 'ban' | 'unban' | 'whitelist_add' | 'whitelist_remove' | 'op' | 'deop';
+      action: 'kick' | 'ban' | 'unban' | 'whitelist_add' | 'whitelist_remove' | 'op' | 'deop';
       playerName: string;
       reason?: string;
     }
@@ -430,12 +433,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  extractZip: (id: string, zipPath: string, destDir: string = '') =>
+  extractZip: (
+    id: string,
+    zipPath: string,
+    destDir: string = '',
+    deleteAfter: boolean = false
+  ) =>
     apiRequest<{ ok: boolean; filesExtracted: number; totalBytes: number; server: ServerWithMetrics }>(
       `/api/servers/${id}/files/extract`,
       {
         method: 'POST',
-        body: JSON.stringify({ zipPath, destDir }),
+        body: JSON.stringify({ zipPath, destDir, deleteAfter }),
       }
     ),
   deleteFile: (id: string, path: string) =>
@@ -457,6 +465,8 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/servers/${id}/files/upload`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
       const token = getAuthToken();
       if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       xhr.upload.onprogress = (event) => {

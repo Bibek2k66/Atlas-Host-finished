@@ -27,8 +27,13 @@ import {
   Sun,
   Moon,
   ShieldAlert,
+  Upload,
+  RotateCcw,
 } from 'lucide-react';
+import { signOut } from 'firebase/auth';
+import { auth } from './lib/firebase.ts';
 import { api, getAuthToken, setAuthToken } from './lib/api.ts';
+import { uploadManager, type UploadJobSnapshot } from './lib/uploadManager.ts';
 import { AuthView } from './components/AuthView.tsx';
 import { InstancesDashboard } from './components/InstancesDashboard.tsx';
 import { ConsoleView } from './components/ConsoleView.tsx';
@@ -81,7 +86,7 @@ const DEFAULT_SETTINGS: PlatformSettings = {
   panelName: 'ATLAS host',
   websiteDomain: 'atlashost.local',
   websiteDescription: 'Minecraft server hosting control plane with Java & Bedrock support.',
-  tagline: 'Game Server Control Plane',
+  tagline: 'Minecraft Server Control Plane',
   accentColor: 'blue',
   themeMode: 'dark',
   nodeName: 'local-node-01',
@@ -141,22 +146,42 @@ function isAdminRole(role: UserRole): boolean {
   return role === 'super_admin' || role === 'admin';
 }
 
+const SERVER_SUBTABS: WorkspaceTab[] = [
+  'console',
+  'files',
+  'worlds',
+  'players',
+  'backups',
+  'software',
+  'plugins',
+  'properties',
+  'optimization',
+];
+
 function getInitialRouteState(): {
   path: string;
   authMode: 'login' | 'register' | null;
   tab: WorkspaceTab;
+  serverId: string | null;
 } {
   const path = window.location.pathname || '/';
-  if (path === '/login') return { path, authMode: 'login', tab: 'overview' };
-  if (path === '/register') return { path, authMode: 'register', tab: 'overview' };
-  if (path === '/admin/settings') return { path, authMode: null, tab: 'admin-settings' };
-  if (path === '/admin/servers/create') return { path, authMode: null, tab: 'admin-deploy' };
-  if (path.startsWith('/admin')) return { path, authMode: null, tab: 'admin-node' };
-  if (path === '/servers') return { path, authMode: null, tab: 'servers' };
-  if (path === '/notifications') return { path, authMode: null, tab: 'notifications' };
-  if (path === '/support') return { path, authMode: null, tab: 'support' };
-  if (path === '/account') return { path, authMode: null, tab: 'account' };
-  return { path, authMode: null, tab: 'overview' };
+  if (path === '/login') return { path, authMode: 'login', tab: 'overview', serverId: null };
+  if (path === '/register') return { path, authMode: 'register', tab: 'overview', serverId: null };
+  if (path === '/admin/settings') return { path, authMode: null, tab: 'admin-settings', serverId: null };
+  if (path === '/admin/servers/create') return { path, authMode: null, tab: 'admin-deploy', serverId: null };
+  if (path.startsWith('/admin')) return { path, authMode: null, tab: 'admin-node', serverId: null };
+  if (path === '/servers') return { path, authMode: null, tab: 'servers', serverId: null };
+  if (path.startsWith('/servers/')) {
+    const parts = path.split('/').filter(Boolean);
+    const sid = parts[1] || null;
+    const sub = parts[2] as WorkspaceTab | undefined;
+    const validTab = sub && SERVER_SUBTABS.includes(sub) ? sub : 'console';
+    return { path, authMode: null, tab: validTab, serverId: sid };
+  }
+  if (path === '/notifications') return { path, authMode: null, tab: 'notifications', serverId: null };
+  if (path === '/support') return { path, authMode: null, tab: 'support', serverId: null };
+  if (path === '/account') return { path, authMode: null, tab: 'account', serverId: null };
+  return { path, authMode: null, tab: 'overview', serverId: null };
 }
 
 export default function App() {
@@ -166,9 +191,10 @@ export default function App() {
   const [authViewMode, setAuthViewMode] = useState<'login' | 'register' | null>(initialRoute.authMode);
   const [routePath, setRoutePath] = useState<string>(initialRoute.path);
 
+  const [authInitializing, setAuthInitializing] = useState(true);
   const [user, setUser] = useState<UserPublic | null>(null);
   const [servers, setServers] = useState<ServerWithMetrics[]>([]);
-  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(initialRoute.serverId);
   const [softwareCatalog, setSoftwareCatalog] = useState<SoftwareCatalogItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
@@ -179,6 +205,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
+  const [uploadJobs, setUploadJobs] = useState<UploadJobSnapshot[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeServer = servers.find((s) => s.id === selectedServerId) || servers[0] || null;
@@ -204,6 +231,9 @@ export default function App() {
       setRoutePath(next.path);
       setAuthViewMode(next.authMode);
       setActiveTab(next.tab);
+      if (next.serverId) {
+        setSelectedServerId(next.serverId);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -221,6 +251,34 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    api
+      .me()
+      .then((res) => {
+        if (cancelled) return;
+        setAuthToken(res.wsToken || null);
+        setUser(res.user);
+        if (initialRoute.authMode) {
+          setAuthViewMode(null);
+          pushPath('/');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthToken(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAuthInitializing(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     document.title = `${settings.panelName} — Minecraft Server Hosting Panel`;
   }, [settings.panelName]);
 
@@ -232,9 +290,10 @@ export default function App() {
         api.getAnnouncements(),
       ]);
       setServers(srvRes.servers);
-      if (srvRes.servers.length > 0 && !selectedServerId) {
-        setSelectedServerId(srvRes.servers[0].id);
-      }
+      setSelectedServerId((curr) => {
+        if (curr && srvRes.servers.some((s) => s.id === curr)) return curr;
+        return srvRes.servers[0]?.id || null;
+      });
       if (srvRes.softwareCatalog) {
         setSoftwareCatalog(srvRes.softwareCatalog);
       }
@@ -248,17 +307,23 @@ export default function App() {
   function handleAuthenticated(token: string, authedUser: UserPublic) {
     setAuthToken(token);
     setUser(authedUser);
+    setAuthInitializing(false);
     setAuthViewMode(null);
     if (routePath.startsWith('/admin') && isStaffRole(authedUser.role)) {
       setActiveTab(routePath === '/admin/settings' ? 'admin-settings' : 'admin-node');
-    } else {
+    } else if (routePath === '/login' || routePath === '/register') {
       setActiveTab('overview');
       pushPath('/');
+    } else {
+      const next = getInitialRouteState();
+      setActiveTab(next.tab);
+      if (next.serverId) setSelectedServerId(next.serverId);
     }
   }
 
   function handleLogout() {
     api.logout().catch(() => {});
+    signOut(auth).catch(() => {});
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -270,6 +335,7 @@ export default function App() {
     setConsoleLogs({});
     setAdminSnapshot(null);
     setNotifications([]);
+    setActiveTab('overview');
     pushPath('/');
   }
 
@@ -296,11 +362,23 @@ export default function App() {
         .then((snap) => setAdminSnapshot(snap))
         .catch(() => {});
     }
+    const unsubJobs = uploadManager.subscribe(setUploadJobs);
+    const unsubDone = uploadManager.onCompleted(({ job, server: updatedSrv }) => {
+      if (updatedSrv) {
+        setServers((prev) => prev.map((s) => (s.id === updatedSrv.id ? updatedSrv : s)));
+      }
+      notify(`Uploaded ${job.uploadedLabel || job.relativePath}`);
+    });
+    void uploadManager.resumeAll();
+    return () => {
+      unsubJobs();
+      unsubDone();
+    };
   }, [user?.id]);
 
   useEffect(() => {
+    if (!user) return;
     const token = getAuthToken();
-    if (!user || !token) return;
 
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -308,7 +386,9 @@ export default function App() {
     function connect() {
       if (closedByEffect) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token!)}`;
+      const url = token
+        ? `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`
+        : `${protocol}//${window.location.host}/ws`;
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
@@ -429,6 +509,16 @@ export default function App() {
     } catch (err) {
       notify((err as Error).message, true);
     }
+  }
+
+  if (authInitializing) {
+    return (
+      <div className="min-h-screen obsidian-ambient-bg text-zinc-900 dark:text-zinc-100 flex items-center justify-center">
+        <div className="obsidian-panel rounded-xl px-6 py-4 text-xs text-zinc-500 dark:text-zinc-400">
+          Restoring session...
+        </div>
+      </div>
+    );
   }
 
   if (!user) {
@@ -1126,6 +1216,105 @@ export default function App() {
               ))}
           </motion.div>
         </main>
+        {uploadJobs.length > 0 && (
+          <div className="fixed bottom-4 left-4 lg:left-72 z-40 w-80 max-w-[calc(100vw-2rem)] obsidian-panel rounded-xl border border-blue-500/35 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-xl shadow-2xl p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+              <span className="inline-flex items-center gap-1.5">
+                <Upload className="w-3.5 h-3.5 text-blue-500" />
+                <span>Transfers ({uploadJobs.length})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void uploadManager.clearFinished()}
+                className="text-[11px] font-normal text-zinc-500 hover:text-zinc-200"
+              >
+                Clear finished
+              </button>
+            </div>
+            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+              {uploadJobs.slice(0, 4).map((job) => {
+                const pct =
+                  job.fileSize > 0
+                    ? Math.min(100, Math.round((job.bytesUploaded / job.fileSize) * 100))
+                    : job.status === 'completed'
+                    ? 100
+                    : 0;
+                const speedText =
+                  job.speedBps >= 1024 * 1024
+                    ? `${(job.speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+                    : `${Math.round(job.speedBps / 1024)} KB/s`;
+                return (
+                  <div key={job.id} className="space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between gap-2 font-mono">
+                      <span className="truncate text-zinc-700 dark:text-zinc-200">
+                        {job.fileName}
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                        {job.status === 'uploading' && (
+                          <span className="text-blue-500">
+                            {pct}% · {speedText}
+                          </span>
+                        )}
+                        {job.status === 'queued' && <span className="text-zinc-500">Queued</span>}
+                        {job.status === 'assembling' && (
+                          <span className="text-amber-500">Saving...</span>
+                        )}
+                        {job.status === 'completed' && (
+                          <span className="text-emerald-500">Done</span>
+                        )}
+                        {job.status === 'error' && (
+                          <button
+                            type="button"
+                            onClick={() => void uploadManager.retryJob(job.id)}
+                            title={job.error || 'Retry'}
+                            className="text-red-500 hover:text-red-400 inline-flex items-center gap-0.5"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Retry</span>
+                          </button>
+                        )}
+                        {job.status !== 'completed' && (
+                          <button
+                            type="button"
+                            onClick={() => void uploadManager.cancelJob(job.id)}
+                            title="Cancel transfer"
+                            className="text-zinc-400 hover:text-red-500"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                    <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-150 ${
+                          job.status === 'error'
+                            ? 'bg-red-500'
+                            : job.status === 'completed'
+                            ? 'bg-emerald-500'
+                            : job.status === 'assembling'
+                            ? 'bg-amber-500 animate-pulse'
+                            : 'bg-blue-500'
+                        }`}
+                        style={{ width: `${job.status === 'assembling' ? 100 : pct}%` }}
+                      />
+                    </div>
+                    {job.status === 'error' && job.error && (
+                      <div className="text-[10px] font-mono text-red-500 truncate" title={job.error}>
+                        {job.error}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {uploadJobs.length > 4 && (
+                <div className="text-[11px] font-mono text-zinc-500">
+                  +{uploadJobs.length - 4} more in queue
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         <a href="https://www.youtube.com/@BivexOfficial" target="_blank" rel="noopener noreferrer"
           className="fixed bottom-3 right-4 z-50 rounded-full border border-red-500/30 bg-zinc-950/95 px-3 py-1.5 text-[11px] font-semibold tracking-wide text-white shadow-lg hover:bg-red-600 transition-colors">
           YT: @BivexOfficial
