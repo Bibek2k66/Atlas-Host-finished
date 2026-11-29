@@ -6,9 +6,14 @@ import { DATA_ROOT } from './store.ts';
 import { getServerRoot } from './provisioning.ts';
 
 const RUNTIME_DIR = path.join(DATA_ROOT, 'runtime');
-const PLAYIT_BIN = path.join(RUNTIME_DIR, 'playit');
+const PLAYIT_ASSET = process.platform === 'win32'
+  ? 'playit-windows-x86_64.exe'
+  : process.arch === 'arm64'
+    ? 'playit-linux-aarch64'
+    : 'playit-linux-amd64';
+const PLAYIT_BIN = path.join(RUNTIME_DIR, process.platform === 'win32' ? 'playit.exe' : 'playit');
 const PLAYIT_DOWNLOAD_URL =
-  'https://github.com/playit-cloud/playit-agent/releases/download/v2.0.2/playit-linux-amd64';
+  `https://github.com/playit-cloud/playit-agent/releases/download/v2.0.2/${PLAYIT_ASSET}`;
 const JAR_CACHE_DIR = path.join(DATA_ROOT, 'cache');
 
 export function getRequiredJavaMajor(mcVersion: string): 21 | 25 {
@@ -157,7 +162,7 @@ function getJreDir(major: 21 | 25): string {
 }
 
 function getJreBin(major: 21 | 25): string {
-  return path.join(getJreDir(major), 'bin', 'java');
+  return path.join(getJreDir(major), 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
 }
 
 function parseJavaMajorFromVersionOutput(output: string): number | null {
@@ -224,10 +229,16 @@ export async function ensureJavaRuntime(
   const installPromise = (async () => {
     fs.mkdirSync(RUNTIME_DIR, { recursive: true });
     const jreDir = getJreDir(requiredMajor);
-    const archivePath = path.join(RUNTIME_DIR, `temurin-jre-${requiredMajor}.tar.gz`);
-    const url = `https://api.adoptium.net/v3/binary/latest/${requiredMajor}/ga/linux/x64/jre/hotspot/normal/eclipse`;
+    const isWindows = process.platform === 'win32';
+    const os = isWindows ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux';
+    const architecture = process.arch === 'arm64' ? 'aarch64' : 'x64';
+    const archivePath = path.join(
+      RUNTIME_DIR,
+      `temurin-jre-${requiredMajor}-${os}-${architecture}.${isWindows ? 'zip' : 'tar.gz'}`
+    );
+    const url = `https://api.adoptium.net/v3/binary/latest/${requiredMajor}/ga/${os}/${architecture}/jre/hotspot/normal/eclipse`;
 
-    log(`Java ${requiredMajor} runtime not detected — downloading Eclipse Temurin OpenJDK ${requiredMajor} JRE...`);
+    log(`Java ${requiredMajor} runtime not detected — downloading Eclipse Temurin OpenJDK ${requiredMajor} JRE for ${os}/${architecture}...`);
     await downloadFileStrict(url, archivePath, (mb, totalMb) => {
       log(
         totalMb
@@ -236,14 +247,44 @@ export async function ensureJavaRuntime(
       );
     });
 
-    log(`Extracting OpenJDK ${requiredMajor} JRE into data/runtime/jre-${requiredMajor}...`);
+    log(`Extracting OpenJDK ${requiredMajor} JRE into ${jreDir}...`);
     if (fs.existsSync(jreDir)) {
       fs.rmSync(jreDir, { recursive: true, force: true });
     }
     fs.mkdirSync(jreDir, { recursive: true });
-    execFileSync('tar', ['-xzf', archivePath, '-C', jreDir, '--strip-components=1'], {
-      stdio: 'ignore',
-    });
+    if (isWindows) {
+      // Windows Temurin packages are ZIP files. Expand them with the PowerShell
+      // utility available on supported Windows installations.
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:ATLAS_JAVA_ARCHIVE -DestinationPath $env:ATLAS_JAVA_DEST -Force',
+        ],
+        {
+          stdio: 'ignore',
+          env: { ...process.env, ATLAS_JAVA_ARCHIVE: archivePath, ATLAS_JAVA_DEST: jreDir },
+        }
+      );
+      // Adoptium ZIPs contain one versioned top-level directory. Flatten it so
+      // getJreBin() has the same stable path on Windows and Unix.
+      const entries = fs.readdirSync(jreDir, { withFileTypes: true });
+      const nested = entries.length === 1 && entries[0].isDirectory()
+        ? path.join(jreDir, entries[0].name)
+        : '';
+      if (nested && fs.existsSync(path.join(nested, 'bin', 'java.exe'))) {
+        for (const name of fs.readdirSync(nested)) {
+          fs.renameSync(path.join(nested, name), path.join(jreDir, name));
+        }
+        fs.rmSync(nested, { recursive: true, force: true });
+      }
+    } else {
+      execFileSync('tar', ['-xzf', archivePath, '-C', jreDir, '--strip-components=1'], {
+        stdio: 'ignore',
+      });
+    }
     if (fs.existsSync(archivePath)) {
       fs.unlinkSync(archivePath);
     }

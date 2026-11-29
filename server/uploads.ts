@@ -11,7 +11,7 @@ import { resolveConfinedPath } from './security.ts';
 import { DATA_ROOT, store } from './store.ts';
 
 export const UPLOADS_ROOT = path.join(DATA_ROOT, 'uploads');
-export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks (well below 32 MB proxy cap)
+export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // Keep chunks compatible with the original working upload path
 
 export interface UploadSessionMeta {
   uploadId: string;
@@ -56,13 +56,26 @@ function persistMeta(meta: UploadSessionMeta): void {
   const prev = sessionWriteChains.get(meta.uploadId) || Promise.resolve();
   const next = prev
     .then(async () => {
-      const tmp = `${metaPath}.tmp`;
+      const tmp = `${metaPath}.${process.pid}.tmp`;
       await fs.promises.mkdir(path.dirname(metaPath), { recursive: true });
       await fs.promises.writeFile(tmp, snapshot, 'utf8');
-      await fs.promises.rename(tmp, metaPath);
+      try {
+        // Atomic replacement on POSIX and on Windows versions/filesystems that support it.
+        await fs.promises.rename(tmp, metaPath);
+      } catch (renameError) {
+        // Windows can reject replacing an existing destination (for example when
+        // antivirus/indexing briefly holds the file). Fall back to a replace.
+        try {
+          await fs.promises.unlink(metaPath);
+        } catch (unlinkError) {
+          if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError;
+        }
+        await fs.promises.rename(tmp, metaPath);
+      }
     })
-    .catch(() => {
-      // Ignore write error during cleanup
+    .catch((error) => {
+      // Keep upload metadata failures visible in the local server terminal.
+      console.error(`[AtlasHost] Failed to persist upload session ${meta.uploadId}:`, error);
     });
   sessionWriteChains.set(meta.uploadId, next);
 }
@@ -115,6 +128,26 @@ export function initUploadSession(params: {
   const { server, userId, directory, relativePath, fileName, fileSize, extract } = params;
   if (!Number.isFinite(fileSize) || fileSize < 0) {
     throw new Error('Invalid file size');
+  }
+  // Hard safety ceiling: 100 GiB per individual file. The admin-configured
+  // limit may be lower, but can never raise this physical safety ceiling.
+  const hardMaxBytes = 100 * 1024 * 1024 * 1024;
+  const settings = store.getSettings();
+  const configuredMaxBytes = Math.min(
+    hardMaxBytes,
+    Math.max(4, Number(settings.maxUploadMb) || 102400) * 1024 * 1024
+  );
+  if (fileSize > configuredMaxBytes) {
+    throw new Error(`File exceeds the configured upload limit of ${(configuredMaxBytes / (1024 * 1024)).toLocaleString()} MB (maximum 100 GB)`);
+  }
+  if (fileName.toLowerCase().endsWith('.zip')) {
+    const configuredZipMaxBytes = Math.min(
+      hardMaxBytes,
+      Math.max(16, Number(settings.maxZipMb) || 102400) * 1024 * 1024
+    );
+    if (fileSize > configuredZipMaxBytes) {
+      throw new Error(`ZIP exceeds the configured ZIP upload limit of ${(configuredZipMaxBytes / (1024 * 1024)).toLocaleString()} MB (maximum 100 GB)`);
+    }
   }
   const chunkSize = Math.min(8 * 1024 * 1024, Math.max(512 * 1024, Number(params.chunkSize) || DEFAULT_CHUNK_SIZE));
   const root = getServerRoot(server.id);

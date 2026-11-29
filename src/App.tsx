@@ -110,8 +110,8 @@ const DEFAULT_SETTINGS: PlatformSettings = {
   autoUpdateCatalog: true,
   backupStorageLimitMb: 4096,
   backupRetentionDefault: 5,
-  maxUploadMb: 128,
-  maxZipMb: 256,
+  maxUploadMb: 102400,
+  maxZipMb: 102400,
   rateLimitPerMin: 180,
   smtp: {
     host: '',

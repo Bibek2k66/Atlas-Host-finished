@@ -884,6 +884,72 @@ export function compressEntriesToZipFile(
   return { fileName: path.basename(safeOut), sizeBytes };
 }
 
+
+/**
+ * Build a selected-file ZIP on disk rather than buffering the archive in RAM.
+ * Python's zipfile enables ZIP64, so large selections are supported.
+ * The destination is a caller-owned temporary file outside the server workspace.
+ */
+export function createZipArchiveFile(
+  serverId: string,
+  relPaths: string[],
+  outputAbsPath: string
+): { fileName: string; sizeBytes: number } {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) {
+    throw new Error('Select at least one file or folder');
+  }
+  const root = getServerRoot(serverId);
+  const safePaths = relPaths.map((rel) => {
+    const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean || clean.split('/').some((part) => part === '..')) {
+      throw new Error(`Invalid selection path: ${rel}`);
+    }
+    const abs = resolveConfinedPath(root, clean);
+    if (!fs.existsSync(abs)) throw new Error(`Selected path does not exist: ${clean}`);
+    return clean;
+  });
+  const script = String.raw`
+import json, os, sys, zipfile
+root = os.path.realpath(sys.argv[1])
+out = os.path.abspath(sys.argv[2])
+paths = json.loads(sys.argv[3])
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
+    for rel in paths:
+        clean = rel.replace('\\', '/').lstrip('/')
+        src = os.path.realpath(os.path.join(root, clean))
+        if src != root and not src.startswith(root + os.sep):
+            raise ValueError('Selection path escapes server directory')
+        if os.path.isfile(src):
+            zf.write(src, clean)
+        elif os.path.isdir(src):
+            for base, dirs, files in os.walk(src, followlinks=False):
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
+                for name in files:
+                    full = os.path.join(base, name)
+                    if os.path.islink(full) or not os.path.isfile(full):
+                        continue
+                    arc = os.path.relpath(full, root).replace(os.sep, '/')
+                    zf.write(full, arc)
+print(os.path.getsize(out))
+`;
+  try {
+    execFileSync('python3', ['-c', script, root, outputAbsPath, JSON.stringify(safePaths)], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+    });
+    return {
+      fileName: `atlas-selection-${Date.now()}.zip`,
+      sizeBytes: fs.statSync(outputAbsPath).size,
+    };
+  } catch (err) {
+    try { fs.rmSync(outputAbsPath, { force: true }); } catch {}
+    const detail = (err as { stderr?: string; message?: string }).stderr ||
+      (err as Error).message || 'ZIP creation failed';
+    throw new Error(String(detail).trim().split(/\r?\n/).slice(-1)[0]);
+  }
+}
+
 export function extractZipToServer(
   serverId: string,
   zipRelPath: string,

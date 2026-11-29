@@ -454,8 +454,8 @@ export const DEFAULT_SETTINGS: PlatformSettings = {
   autoUpdateCatalog: true,
   backupStorageLimitMb: 4096,
   backupRetentionDefault: 5,
-  maxUploadMb: 128,
-  maxZipMb: 256,
+  maxUploadMb: 102400,
+  maxZipMb: 102400,
   rateLimitPerMin: 180,
   smtp: {
     host: '',
@@ -594,6 +594,17 @@ class Store {
 
   private normalizeState(): void {
     let changed = false;
+
+    // Upgrade installations that still carry AtlasHost's former default limits.
+    // Preserve any custom administrator limits rather than overwriting them.
+    if (this.state.settings.maxUploadMb === 128) {
+      this.state.settings.maxUploadMb = 102400;
+      changed = true;
+    }
+    if (this.state.settings.maxZipMb === 256) {
+      this.state.settings.maxZipMb = 102400;
+      changed = true;
+    }
 
     if (
       this.state.settings.panelName === 'AetherNode' ||

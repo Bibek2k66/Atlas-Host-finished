@@ -32,6 +32,7 @@ import {
   copyServerEntry,
   copyWorld,
   createBackup,
+  createZipArchiveFile,
   createServerDirectory,
   createWorld,
   deleteBackup,
@@ -1791,12 +1792,26 @@ async function startApplication(): Promise<void> {
       res.status(400).json({ error: 'Select at least one file or folder' });
       return;
     }
+    const tempZip = path.join(TMP_UPLOADS_DIR, `atlas-download-${crypto.randomBytes(12).toString('hex')}.zip`);
     try {
-      const buffer = zipEntriesToBuffer(server.id, paths);
+      const archive = createZipArchiveFile(server.id, paths, tempZip);
+      const safeServerName = server.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'server';
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="${server.name.replace(/[^a-zA-Z0-9_-]/g, '_')}-selection.zip"`);
-      res.send(buffer);
+      res.setHeader('Content-Length', String(archive.sizeBytes));
+      res.setHeader('Content-Disposition', `attachment; filename="${safeServerName}-selection.zip"`);
+      const stream = fs.createReadStream(tempZip);
+      stream.on('error', (err) => {
+        if (!res.headersSent) res.status(500).json({ error: 'Failed to stream ZIP download' });
+        else res.destroy(err);
+      });
+      stream.on('close', () => fs.promises.unlink(tempZip).catch(() => {}));
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+        fs.promises.unlink(tempZip).catch(() => {});
+      });
+      stream.pipe(res);
     } catch (err) {
+      fs.promises.unlink(tempZip).catch(() => {});
       res.status(400).json({ error: (err as Error).message });
     }
   });
@@ -3603,8 +3618,8 @@ async function startApplication(): Promise<void> {
       ['deletionGraceHours', 1, 720],
       ['backupStorageLimitMb', 256, 262144],
       ['backupRetentionDefault', 1, 50],
-      ['maxUploadMb', 4, 512],
-      ['maxZipMb', 16, 1024],
+      ['maxUploadMb', 4, 102400],
+      ['maxZipMb', 16, 102400],
       ['rateLimitPerMin', 30, 5000],
     ];
     for (const [key, min, max] of numericBounds) {

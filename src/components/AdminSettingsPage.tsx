@@ -782,7 +782,7 @@ export function AdminSettingsPage({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block font-medium mb-1">Max Upload (MB)</label>
+                    <label className="block font-medium mb-1">Max Upload per File (MB) — up to 102400</label>
                     <input
                       type="number"
                       value={form.maxUploadMb}
@@ -791,7 +791,7 @@ export function AdminSettingsPage({
                     />
                   </div>
                   <div>
-                    <label className="block font-medium mb-1">Max ZIP Size (MB)</label>
+                    <label className="block font-medium mb-1">Max ZIP Size (MB) — up to 102400</label>
                     <input
                       type="number"
                       value={form.maxZipMb}

@@ -719,9 +719,6 @@ class RuntimeManager {
       if (localIpMatch) nextPlayit.customIp = localIpMatch[1].trim() || '127.0.0.1';
       nextPlayit.enabled = true;
       nextPlayit.status = 'connected';
-     writeServerPropertiesMap(server, {
-  'server-ip': '0.0.0.0',
-});
     } else {
       if (typeof opts.publicAddress === 'string') {
         nextPlayit.publicAddress = opts.publicAddress.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
@@ -1121,19 +1118,23 @@ class RuntimeManager {
         'utf8'
       );
 
-     
-const props = readServerPropertiesMap(server.id);
-
-writeServerPropertiesMap(curr, {
-  'server-port': String(curr.port),
-  'server-ip': '0.0.0.0',
-});
-
+      // Bind to all interfaces so localhost, LAN clients, and Playit can reach
+      // the same Minecraft process. Do not bind server-ip to a tunnel address.
+      writeServerPropertiesMap(curr, {
+        'server-port': String(curr.port),
+        'server-ip': '0.0.0.0',
+      });
 
       if (curr.playit.enabled) {
         void this.startPlayitTunnel(curr, session);
       }
 
+      this.appendLog(
+        server.id,
+        'SYSTEM',
+        'Network',
+        `Minecraft will listen on 0.0.0.0:${curr.port}. Join from this PC with localhost:${curr.port} or 127.0.0.1:${curr.port}.`
+      );
       this.spawnRealMinecraftProcess(curr, spec, session);
     } catch (err) {
       const errMsg = (err as Error).message || 'Failed to prepare Minecraft server runtime';
@@ -1181,7 +1182,12 @@ writeServerPropertiesMap(curr, {
       this.appendLog(server.id, 'SYSTEM', 'Daemon', `Executing real JVM: ${path.basename(javaBin)} ${args.join(' ')}`);
     }
 
-    const child = spawn(command, args, { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, {
+      cwd: root,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
     session.childProcess = child;
 
     const handleOutputLine = (rawLine: string, defaultLevel: ConsoleLogLine['level']) => {

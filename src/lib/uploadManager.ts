@@ -54,8 +54,8 @@ interface UploadStatusResponse {
 
 const DB_NAME = 'atlas_upload_queue_v1';
 const STORE_NAME = 'jobs';
-const DEFAULT_CLIENT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks
-const MAX_PARALLEL_TRANSFERS = 6;
+const DEFAULT_CLIENT_CHUNK_SIZE = 4 * 1024 * 1024; // Keep the proven 4 MiB request size for proxy compatibility
+const MAX_PARALLEL_TRANSFERS = 6; // Preserve the original working transfer concurrency
 const MAX_CHUNK_RETRIES = 3;
 
 export async function collectDroppedFiles(
@@ -184,24 +184,10 @@ class PersistentUploadManager {
         tx.onerror = () => reject(tx.error);
       });
     } catch {
-      // Fallback: if browser refuses cloning File directly, convert to raw Blob
-      try {
-        const buf = await record.fileBlob.arrayBuffer();
-        const fallbackBlob = new Blob([buf], {
-          type: record.fileBlob.type || 'application/octet-stream',
-        });
-        const cloned: PersistedUploadRecord = { ...record, fileBlob: fallbackBlob };
-        const db = await this.openDb();
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, 'readwrite');
-          tx.objectStore(STORE_NAME).put(cloned);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-        this.jobs.set(record.id, cloned);
-      } catch {
-        // IndexedDB quota or disabled mode — keep in memory
-      }
+      // Do not call fileBlob.arrayBuffer() here: duplicating a multi-GB file in RAM
+      // can freeze or crash the browser. The active upload can continue from the
+      // original File/Blob held in memory; refresh-resume is best-effort when the
+      // browser's IndexedDB quota or storage policy rejects persistence.
     }
   }
 
