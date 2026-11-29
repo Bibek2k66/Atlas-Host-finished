@@ -95,7 +95,7 @@ export function buildDefaultProperties(server: ServerRecord): Record<string, str
   }
   return {
     'server-port': String(server.port),
-    'server-ip': server.playit.customIp || '0.0.0.0',
+    'server-ip': '0.0.0.0',
     motd: `\\u00A7b${server.name} \\u00A77| \\u00A7f${panelName} (${server.software} ${server.version})`,
     gamemode: 'survival',
     difficulty: 'normal',
