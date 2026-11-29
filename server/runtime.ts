@@ -719,9 +719,9 @@ class RuntimeManager {
       if (localIpMatch) nextPlayit.customIp = localIpMatch[1].trim() || '127.0.0.1';
       nextPlayit.enabled = true;
       nextPlayit.status = 'connected';
-      writeServerPropertiesMap(server, {
-        'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
-      });
+     writeServerPropertiesMap(server, {
+  'server-ip': '0.0.0.0',
+});
     } else {
       if (typeof opts.publicAddress === 'string') {
         nextPlayit.publicAddress = opts.publicAddress.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
@@ -753,9 +753,9 @@ class RuntimeManager {
 
     const updated = store.updateServer(serverId, { playit: nextPlayit })!;
     fs.writeFileSync(path.join(getServerRoot(serverId), 'playit.toml'), buildPlayitToml(updated), 'utf8');
-    writeServerPropertiesMap(updated, {
-      'server-ip': nextPlayit.customIp === '127.0.0.1' ? '0.0.0.0' : nextPlayit.customIp,
-    });
+   writeServerPropertiesMap(updated, {
+  'server-ip': '0.0.0.0',
+});
 
     this.appendLog(
       serverId,
@@ -1121,13 +1121,14 @@ class RuntimeManager {
         'utf8'
       );
 
-      const props = readServerPropertiesMap(server.id);
-      if (!props['server-port'] || Number(props['server-port']) !== curr.port) {
-        writeServerPropertiesMap(curr, {
-          'server-port': String(curr.port),
-          'server-ip': curr.playit.customIp && curr.playit.customIp !== '127.0.0.1' ? curr.playit.customIp : '0.0.0.0',
-        });
-      }
+     
+const props = readServerPropertiesMap(server.id);
+
+writeServerPropertiesMap(curr, {
+  'server-port': String(curr.port),
+  'server-ip': '0.0.0.0',
+});
+
 
       if (curr.playit.enabled) {
         void this.startPlayitTunnel(curr, session);
