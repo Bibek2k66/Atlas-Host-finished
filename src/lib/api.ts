@@ -177,6 +177,8 @@ export const api = {
       body: JSON.stringify({ idToken }),
     }),
   logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  session: () =>
+    apiRequest<{ authenticated: boolean; user: UserPublic | null; wsToken?: string }>('/api/auth/session'),
   me: () => apiRequest<{ user: UserPublic; wsToken?: string }>('/api/auth/me'),
   changeCredentials: (payload: {
     currentPassword: string;

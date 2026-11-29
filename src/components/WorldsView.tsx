@@ -75,14 +75,16 @@ export function WorldsView({ server, onServerUpdate, onNotify }: WorldsViewProps
     action: 'copy' | 'rename' | 'reset' | 'set_default',
     worldName: string,
     targetName?: string
-  ) {
+  ): Promise<boolean> {
     try {
       const res = await api.worldAction(server.id, { action, worldName, targetName });
       setWorlds(res.worlds);
       onServerUpdate(res.server);
       onNotify(`World ${action.replace('_', ' ')} completed for ${worldName}`);
+      return true;
     } catch (err) {
       onNotify((err as Error).message, true);
+      return false;
     }
   }
 
@@ -202,11 +204,10 @@ export function WorldsView({ server, onServerUpdate, onNotify }: WorldsViewProps
 
       {renaming && (
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            runWorldAction('rename', renaming.oldName, renaming.nextName).then(() =>
-              setRenaming(null)
-            );
+            const ok = await runWorldAction('rename', renaming.oldName, renaming.nextName);
+            if (ok) setRenaming(null);
           }}
           className="obsidian-panel border-blue-500/40 rounded-xl p-3 flex items-center gap-3"
         >
@@ -281,7 +282,11 @@ export function WorldsView({ server, onServerUpdate, onNotify }: WorldsViewProps
                         )}
                         <button
                           type="button"
-                          onClick={() => api.exportWorldZip(server.id, w.name)}
+                          onClick={() =>
+                            api
+                              .exportWorldZip(server.id, w.name)
+                              .catch((err) => onNotify((err as Error).message, true))
+                          }
                           title="Export ZIP"
                           className="p-1.5 text-zinc-400 hover:text-blue-500"
                         >

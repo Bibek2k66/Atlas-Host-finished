@@ -1139,16 +1139,18 @@ class RuntimeManager {
     } catch (err) {
       const errMsg = (err as Error).message || 'Failed to prepare Minecraft server runtime';
       this.appendLog(server.id, 'ERROR', 'Daemon', errMsg);
-      this.cleanupSession(server.id);
-      const stopped = store.updateServer(server.id, {
-        status: 'offline',
-        onlinePlayers: 0,
-        playerNames: [],
-        startedAt: null,
-        lastOfflineAt: new Date().toISOString(),
-      });
-      if (stopped) {
-        this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(stopped) });
+      if (this.sessions.get(server.id) === session) {
+        this.cleanupSession(server.id);
+        const stopped = store.updateServer(server.id, {
+          status: 'offline',
+          onlinePlayers: 0,
+          playerNames: [],
+          startedAt: null,
+          lastOfflineAt: new Date().toISOString(),
+        });
+        if (stopped) {
+          this.broadcast({ type: 'server:update', serverId: server.id, payload: this.enrichServer(stopped) });
+        }
       }
     }
   }
@@ -1283,7 +1285,14 @@ class RuntimeManager {
     });
 
     child.on('error', (err) => {
+      if (this.stoppingChildren.get(server.id) === child) {
+        this.stoppingChildren.delete(server.id);
+      }
       this.appendLog(server.id, 'ERROR', 'Daemon', `Process spawn error: ${err.message}`);
+      const isCurrentSession = this.sessions.get(server.id) === session;
+      if (!isCurrentSession || session.stopping) {
+        return;
+      }
       this.cleanupSession(server.id);
       const stopped = store.updateServer(server.id, {
         status: 'crashed',
@@ -1298,15 +1307,22 @@ class RuntimeManager {
     });
 
     child.on('exit', (code, signal) => {
+      if (this.stoppingChildren.get(server.id) === child) {
+        this.stoppingChildren.delete(server.id);
+      }
       if (stdoutBuf.trim()) handleOutputLine(stdoutBuf, 'INFO');
       if (stderrBuf.trim()) handleOutputLine(stderrBuf, 'WARN');
       const wasStopping = Boolean(session.stopping);
+      const isCurrentSession = this.sessions.get(server.id) === session;
       this.appendLog(
         server.id,
         code && code !== 0 && !wasStopping ? 'CRASH' : 'SYSTEM',
         'Daemon',
         `Minecraft process exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`
       );
+      if (!isCurrentSession) {
+        return;
+      }
       this.cleanupSession(server.id);
       const curr = store.getServerById(server.id);
       if (curr && curr.status !== 'hibernating' && curr.status !== 'offline') {

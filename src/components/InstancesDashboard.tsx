@@ -97,11 +97,14 @@ export function InstancesDashboard({
       srv.playit.enabled && srv.playit.publicAddress
         ? srv.playit.publicAddress
         : `${srv.playit.customIp || '127.0.0.1'}:${srv.port}`;
-    navigator.clipboard.writeText(addr).then(() => {
-      setCopiedId(srv.id);
-      onNotify(`Copied ${addr}`);
-      setTimeout(() => setCopiedId((curr) => (curr === srv.id ? null : curr)), 1600);
-    });
+    navigator.clipboard
+      .writeText(addr)
+      .then(() => {
+        setCopiedId(srv.id);
+        onNotify(`Copied ${addr}`);
+        setTimeout(() => setCopiedId((curr) => (curr === srv.id ? null : curr)), 1600);
+      })
+      .catch(() => onNotify('Clipboard permission denied; copy address manually', true));
   }
 
   const filteredServers = servers.filter((srv) => {

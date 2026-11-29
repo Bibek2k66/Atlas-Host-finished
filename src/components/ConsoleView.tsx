@@ -115,10 +115,13 @@ export function ConsoleView({
       server.playit.enabled && server.playit.publicAddress
         ? server.playit.publicAddress
         : `${server.playit.customIp || '127.0.0.1'}:${server.port}`;
-    navigator.clipboard.writeText(addr).then(() => {
-      setCopiedIp(true);
-      setTimeout(() => setCopiedIp(false), 1800);
-    });
+    navigator.clipboard
+      .writeText(addr)
+      .then(() => {
+        setCopiedIp(true);
+        setTimeout(() => setCopiedIp(false), 1800);
+      })
+      .catch(() => onNotify('Clipboard permission denied; copy address manually', true));
   }
 
   function submitCommand(e: React.FormEvent) {

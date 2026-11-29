@@ -144,6 +144,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const currentPathRef = useRef(currentPath);
+  const dragDepthRef = useRef(0);
 
   useEffect(() => {
     currentPathRef.current = currentPath;
@@ -455,6 +456,7 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
 
   async function handleDrop(e: React.DragEvent) {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setIsDragging(false);
     const items = await collectDroppedFiles(e.dataTransfer);
     if (items.length > 0) {
@@ -691,11 +693,20 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
   return (
     <div
       className="space-y-4"
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
         e.preventDefault();
+        dragDepthRef.current += 1;
         setIsDragging(true);
       }}
-      onDragLeave={() => setIsDragging(false)}
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
+      onDragLeave={() => {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) {
+          setIsDragging(false);
+        }
+      }}
       onDrop={handleDrop}
     >
       {/* Public IP setup guide */}
@@ -1412,7 +1423,11 @@ export function FileManagerView({ server, onServerUpdate, onNotify }: FileManage
                           )}
                           <button
                             type="button"
-                            onClick={() => api.downloadFileOrFolder(server.id, entry.path)}
+                            onClick={() =>
+                              api
+                                .downloadFileOrFolder(server.id, entry.path)
+                                .catch((err) => onNotify((err as Error).message, true))
+                            }
                             title={entry.isDirectory ? 'Download folder as ZIP' : 'Download file'}
                             className="p-1 text-zinc-400 hover:text-blue-500"
                           >

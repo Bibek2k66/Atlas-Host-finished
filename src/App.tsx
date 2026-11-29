@@ -253,14 +253,19 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     api
-      .me()
+      .session()
       .then((res) => {
         if (cancelled) return;
-        setAuthToken(res.wsToken || null);
-        setUser(res.user);
-        if (initialRoute.authMode) {
-          setAuthViewMode(null);
-          pushPath('/');
+        if (res.authenticated && res.user) {
+          setAuthToken(res.wsToken || null);
+          setUser(res.user);
+          if (initialRoute.authMode) {
+            setAuthViewMode(null);
+            pushPath('/');
+          }
+        } else {
+          setAuthToken(null);
+          setUser(null);
         }
       })
       .catch(() => {
@@ -455,7 +460,14 @@ export default function App() {
             const item = msg.payload as NotificationItem;
             setNotifications((prev) => [item, ...prev.filter((n) => n.id !== item.id)].slice(0, 100));
           } else if (msg.type === 'announcement:update') {
-            setAnnouncements(msg.payload as AnnouncementItem[]);
+            if (Array.isArray(msg.payload)) {
+              setAnnouncements(msg.payload as AnnouncementItem[]);
+            } else {
+              api
+                .getAnnouncements()
+                .then((res) => setAnnouncements(res.announcements))
+                .catch(() => {});
+            }
           }
         } catch {
           // Ignore malformed WS message

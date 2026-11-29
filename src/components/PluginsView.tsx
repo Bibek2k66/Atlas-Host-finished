@@ -702,7 +702,9 @@ export function PluginsView({ server, softwareCatalog = [], onServerUpdate, onNo
                           <button
                             type="button"
                             onClick={() =>
-                              api.downloadFileOrFolder(server.id, `${folder}/${item.fileName}`)
+                              api
+                                .downloadFileOrFolder(server.id, `${folder}/${item.fileName}`)
+                                .catch((err) => onNotify((err as Error).message, true))
                             }
                             title="Download"
                             className="p-1.5 text-zinc-400 hover:text-blue-500"

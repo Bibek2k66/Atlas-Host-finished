@@ -1266,6 +1266,21 @@ function writeBackupManifest(serverId: string, entries: BackupEntry[]): void {
   fs.writeFileSync(getBackupsManifestPath(serverId), JSON.stringify(entries, null, 2), 'utf8');
 }
 
+function computeFileSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
 export function listBackups(serverId: string): BackupEntry[] {
   const root = getServerRoot(serverId);
   const backupsDir = path.join(root, 'backups');
@@ -1286,8 +1301,7 @@ export function listBackups(serverId: string): BackupEntry[] {
       if (existing) {
         results.push(existing);
       } else {
-        const buf = fs.readFileSync(full);
-        const hash = crypto.createHash('sha256').update(buf).digest('hex');
+        const hash = computeFileSha256(full);
         results.push({
           id,
           name: id.replace(/^\d+_/, '').replace(/-/g, ' '),
@@ -1442,7 +1456,7 @@ export function verifyBackupIntegrity(
   if (!found || !fs.existsSync(zipPath)) {
     throw new Error('ZIP backup archive not found');
   }
-  const actualSha256 = crypto.createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex');
+  const actualSha256 = computeFileSha256(zipPath);
   const expectedSha256 = found.checksumSha256 || actualSha256;
   const valid = expectedSha256 === actualSha256;
   const manifest = readBackupManifest(serverId).map((b) =>
@@ -1452,19 +1466,30 @@ export function verifyBackupIntegrity(
   return { valid, expectedSha256, actualSha256 };
 }
 
-export function getBackupZipBuffer(serverId: string, backupId: string): { fileName: string; buffer: Buffer } {
+export function getBackupDownloadSource(
+  serverId: string,
+  backupId: string
+): { fileName: string; filePath?: string; sizeBytes?: number; buffer?: Buffer } {
   const root = getServerRoot(serverId);
   const safeId = path.basename(backupId);
   const zipPath = resolveConfinedPath(root, `backups/${safeId}.zip`);
   if (fs.existsSync(zipPath)) {
-    return { fileName: `${safeId}.zip`, buffer: fs.readFileSync(zipPath) };
+    const stat = fs.statSync(zipPath);
+    return { fileName: `${safeId}.zip`, filePath: zipPath, sizeBytes: stat.size };
   }
   const dirPath = resolveConfinedPath(root, `backups/${safeId}`);
   if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
     const entries = collectDirectoryZipEntries(dirPath, [], new Set());
-    return { fileName: `${safeId}.zip`, buffer: createZipBuffer(entries) };
+    const buffer = createZipBuffer(entries);
+    return { fileName: `${safeId}.zip`, sizeBytes: buffer.length, buffer };
   }
   throw new Error('Backup not found');
+}
+
+export function getBackupZipBuffer(serverId: string, backupId: string): { fileName: string; buffer: Buffer } {
+  const src = getBackupDownloadSource(serverId, backupId);
+  if (src.buffer) return { fileName: src.fileName, buffer: src.buffer };
+  return { fileName: src.fileName, buffer: fs.readFileSync(src.filePath!) };
 }
 
 export function saveUploadedBackupZip(
@@ -1524,17 +1549,7 @@ export function saveUploadedBackupZipFromFile(
   const zipPath = resolveConfinedPath(root, `backups/${fileName}`);
   fs.mkdirSync(path.dirname(zipPath), { recursive: true });
   fs.copyFileSync(tempFilePath, zipPath);
-  const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(zipPath, 'r');
-  try {
-    const chunk = Buffer.allocUnsafe(1024 * 1024);
-    let bytesRead = 0;
-    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
-      hash.update(chunk.subarray(0, bytesRead));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
+  const checksumSha256 = computeFileSha256(zipPath);
   const entry: BackupEntry = {
     id,
     name: `${baseLabel} (uploaded)`,
@@ -1543,7 +1558,7 @@ export function saveUploadedBackupZipFromFile(
     sizeMb: Number((stat.size / (1024 * 1024)).toFixed(3)),
     scope: 'full',
     status: 'completed',
-    checksumSha256: hash.digest('hex'),
+    checksumSha256,
     verified: true,
     isAuto: false,
     format: 'zip',

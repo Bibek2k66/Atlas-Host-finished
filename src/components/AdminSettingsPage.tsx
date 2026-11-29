@@ -886,10 +886,14 @@ export function AdminSettingsPage({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    const res = await api.adminUpsertFaq(faqForm);
-                    setFaqs(res.faqs);
-                    setFaqForm({ category: 'General', question: '', answer: '' });
-                    onNotify('Added FAQ item');
+                    try {
+                      const res = await api.adminUpsertFaq(faqForm);
+                      setFaqs(res.faqs);
+                      setFaqForm({ category: 'General', question: '', answer: '' });
+                      onNotify('Added FAQ item');
+                    } catch (err) {
+                      onNotify((err as Error).message, true);
+                    }
                   }}
                   className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
                 >
@@ -922,7 +926,15 @@ export function AdminSettingsPage({
                       </div>
                       <button
                         type="button"
-                        onClick={() => api.adminDeleteFaq(f.id).then((r) => setFaqs(r.faqs))}
+                        onClick={() =>
+                          api
+                            .adminDeleteFaq(f.id)
+                            .then((r) => {
+                              setFaqs(r.faqs);
+                              onNotify('Deleted FAQ item');
+                            })
+                            .catch((err) => onNotify((err as Error).message, true))
+                        }
                         className="p-1 text-zinc-400 hover:text-red-500"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -939,10 +951,14 @@ export function AdminSettingsPage({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    const res = await api.adminUpsertDoc(docForm);
-                    setDocs(res.docs);
-                    setDocForm({ slug: '', title: '', category: 'Guides', summary: '', content: '' });
-                    onNotify('Saved doc article');
+                    try {
+                      const res = await api.adminUpsertDoc(docForm);
+                      setDocs(res.docs);
+                      setDocForm({ slug: '', title: '', category: 'Guides', summary: '', content: '' });
+                      onNotify('Saved doc article');
+                    } catch (err) {
+                      onNotify((err as Error).message, true);
+                    }
                   }}
                   className="space-y-2.5"
                 >
@@ -984,8 +1000,16 @@ export function AdminSettingsPage({
                       </div>
                       <button
                         type="button"
-                        onClick={() => api.adminDeleteDoc(d.id).then((r) => setDocs(r.docs))}
-                        className="p-1 text-zinc-400 hover:text-blue-500"
+                        onClick={() =>
+                          api
+                            .adminDeleteDoc(d.id)
+                            .then((r) => {
+                              setDocs(r.docs);
+                              onNotify('Deleted documentation article');
+                            })
+                            .catch((err) => onNotify((err as Error).message, true))
+                        }
+                        className="p-1 text-zinc-400 hover:text-red-500"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -1012,7 +1036,9 @@ export function AdminSettingsPage({
                 <div className="flex flex-wrap gap-3">
                   <button
                     type="button"
-                    onClick={() => api.adminExportDatabase()}
+                    onClick={() =>
+                      api.adminExportDatabase().catch((err) => onNotify((err as Error).message, true))
+                    }
                     className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -1060,6 +1086,8 @@ export function AdminSettingsPage({
                         onSettingsUpdate(snap.settings);
                         setResetConfirmText('');
                         onNotify('Reset all servers');
+                      } catch (err) {
+                        onNotify((err as Error).message, true);
                       } finally {
                         setResettingPanel(false);
                       }
@@ -1079,6 +1107,8 @@ export function AdminSettingsPage({
                         onSettingsUpdate(snap.settings);
                         setResetConfirmText('');
                         onNotify('Factory reset completed');
+                      } catch (err) {
+                        onNotify((err as Error).message, true);
                       } finally {
                         setResettingPanel(false);
                       }

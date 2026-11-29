@@ -401,7 +401,11 @@ export function BackupsView({ server, onServerUpdate, onNotify }: BackupsViewPro
                           </button>
                           <button
                             type="button"
-                            onClick={() => api.downloadBackup(server.id, b.id)}
+                            onClick={() =>
+                              api
+                                .downloadBackup(server.id, b.id)
+                                .catch((err) => onNotify((err as Error).message, true))
+                            }
                             title="Download ZIP"
                             className="p-1.5 text-zinc-400 hover:text-blue-500"
                           >

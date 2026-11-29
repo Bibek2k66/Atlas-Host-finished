@@ -42,6 +42,7 @@ import {
   exportWorldZip,
   extractUploadedZipFileAsync,
   extractZipToServerAsync,
+  getBackupDownloadSource,
   getBackupZipBuffer,
   getPluginOrModFolder,
   getServerRoot,
@@ -678,7 +679,7 @@ async function startApplication(): Promise<void> {
       tokenHash,
     });
 
-    setSessionCookie(res, rawToken);
+    setSessionCookie(res, rawToken, undefined, req);
     res.status(201).json({
       token: rawToken,
       user: store.toPublicUser(newUser),
@@ -821,7 +822,7 @@ async function startApplication(): Promise<void> {
       });
     }
 
-    setSessionCookie(res, rawToken);
+    setSessionCookie(res, rawToken, undefined, req);
     res.json({
       token: rawToken,
       user: store.toPublicUser(user),
@@ -902,7 +903,7 @@ async function startApplication(): Promise<void> {
         });
       }
 
-      setSessionCookie(res, rawToken);
+      setSessionCookie(res, rawToken, undefined, req);
       res.json({
         token: rawToken,
         user: store.toPublicUser(user),
@@ -917,8 +918,25 @@ async function startApplication(): Promise<void> {
     if (req.authSessionId) {
       store.removeSession(req.authSessionId);
     }
-    clearSessionCookie(res);
+    clearSessionCookie(res, req);
     res.json({ ok: true });
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    const bearerToken = extractBearerToken(req);
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+    const auth = resolveAuth(bearerToken || cookieToken);
+    if (!auth) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+    const wsToken = signSessionToken({
+      userId: auth.user.id,
+      sessionId: auth.sessionId,
+      role: auth.user.role,
+    });
+    res.json({ authenticated: true, user: store.toPublicUser(auth.user), wsToken });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1908,12 +1926,18 @@ async function startApplication(): Promise<void> {
         const count = bulkMoveEntries(server.id, paths, String(targetDir || ''));
         runtime.recordFileOperation(server.id, 'bulk_move', paths[0], req.authUser!.username, `Moved ${count} items`, targetDir);
       } else if (action === 'compress') {
-        const safeArchive = (archiveName || `archive-${Date.now()}.zip`).replace(/[^a-zA-Z0-9._-]/g, '_');
-        const outPath = targetDir
-          ? path.posix.join(targetDir, safeArchive.endsWith('.zip') ? safeArchive : `${safeArchive}.zip`)
-          : safeArchive.endsWith('.zip')
-            ? safeArchive
-            : `${safeArchive}.zip`;
+        const rawArchive = (archiveName || `archive-${Date.now()}.zip`).trim().replace(/\\/g, '/').replace(/^\/+/, '');
+        const normalizedPosix = path.posix.normalize(rawArchive);
+        const rawDir = path.posix.dirname(normalizedPosix);
+        const rawBase = path.posix.basename(normalizedPosix);
+        const sanitizedBase = (rawBase && rawBase !== '.' && rawBase !== '..' ? rawBase : `archive-${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const zipFileName = sanitizedBase.toLowerCase().endsWith('.zip') ? sanitizedBase : `${sanitizedBase}.zip`;
+        const effectiveDir = targetDir
+          ? String(targetDir).trim().replace(/\\/g, '/').replace(/^\/+/, '')
+          : rawDir !== '.' && rawDir !== '/'
+            ? rawDir
+            : '';
+        const outPath = effectiveDir ? path.posix.join(effectiveDir, zipFileName) : zipFileName;
         const info = compressEntriesToZipFile(server.id, paths, outPath, server.diskLimitMb);
         runtime.recordFileOperation(
           server.id,
@@ -2768,10 +2792,25 @@ async function startApplication(): Promise<void> {
     const server = getAuthorizedServer(req, res);
     if (!server) return;
     try {
-      const { fileName, buffer } = getBackupZipBuffer(server.id, String(req.params.backupId || ''));
+      const src = getBackupDownloadSource(server.id, String(req.params.backupId || ''));
       res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      res.send(buffer);
+      if (typeof src.sizeBytes === 'number') {
+        res.setHeader('Content-Length', String(src.sizeBytes));
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${src.fileName}"`);
+      if (src.filePath) {
+        const stream = fs.createReadStream(src.filePath);
+        stream.on('error', (err) => {
+          if (!res.headersSent) res.status(500).json({ error: 'Failed to stream backup ZIP' });
+          else res.destroy(err);
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+      } else {
+        res.send(src.buffer);
+      }
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

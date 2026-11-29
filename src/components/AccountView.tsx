@@ -461,8 +461,10 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
             <button
               type="button"
               onClick={() => {
-                navigator.clipboard.writeText(createdRawToken);
-                onNotify('Copied API token');
+                navigator.clipboard
+                  .writeText(createdRawToken)
+                  .then(() => onNotify('Copied API token'))
+                  .catch(() => onNotify('Clipboard permission denied; copy the token manually', true));
               }}
               className="px-2.5 py-1 rounded bg-emerald-600 text-white inline-flex items-center gap-1"
             >

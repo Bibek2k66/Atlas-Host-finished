@@ -1919,7 +1919,8 @@ export function AdminNodeView({
                           onSnapshotUpdate(res.snapshot);
                           onSettingsUpdate(res.settings);
                           onNotify('Updated marketplace sources');
-                        });
+                        })
+                        .catch((err) => onNotify((err as Error).message, true));
                     }}
                     className={`px-3 py-1.5 rounded-lg border capitalize ${
                       enabled
@@ -1956,7 +1957,8 @@ export function AdminNodeView({
                       onSettingsUpdate(res.settings);
                       setBlockedSlugInput('');
                       onNotify(`Blocked slug "${clean}"`);
-                    });
+                    })
+                    .catch((err) => onNotify((err as Error).message, true));
                 }}
                 className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-medium"
               >
@@ -1981,6 +1983,7 @@ export function AdminNodeView({
                           onSnapshotUpdate(res.snapshot);
                           onSettingsUpdate(res.settings);
                         })
+                        .catch((err) => onNotify((err as Error).message, true))
                     }
                     className="px-2.5 py-1 rounded bg-red-500/10 border border-red-500/30 font-mono text-red-500 inline-flex items-center gap-1"
                   >
@@ -2138,6 +2141,7 @@ export function AdminNodeView({
                             setSelectedTicket(res.ticket);
                             fetchNodeSnapshot();
                           })
+                          .catch((err) => onNotify((err as Error).message, true))
                       }
                       className="px-2 py-1 rounded bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-[11px]"
                     >
@@ -2240,6 +2244,7 @@ export function AdminNodeView({
                                 onSnapshotUpdate(res.snapshot);
                                 onNotify('Retried email dispatch');
                               })
+                              .catch((err) => onNotify((err as Error).message, true))
                           }
                           className="text-blue-500 hover:underline"
                         >

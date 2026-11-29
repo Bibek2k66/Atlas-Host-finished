@@ -111,15 +111,36 @@ export function hashSessionToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
-export function setSessionCookie(res: Response, rawToken: string, maxAgeMs: number = SESSION_TTL_MS): void {
+function isHttpsRequest(req?: Request): boolean {
+  if (!req) return true;
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string') {
+    return proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
+export function setSessionCookie(
+  res: Response,
+  rawToken: string,
+  maxAgeMs: number = SESSION_TTL_MS,
+  req?: Request
+): void {
   const maxAgeSec = Math.max(60, Math.floor(maxAgeMs / 1000));
   const expiresUtc = new Date(Date.now() + maxAgeMs).toUTCString();
-  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresUtc}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  const attrs = isHttpsRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
+  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresUtc}; ${attrs}`;
   res.append('Set-Cookie', cookie);
 }
 
-export function clearSessionCookie(res: Response): void {
-  const cookie = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`;
+export function clearSessionCookie(res: Response, req?: Request): void {
+  const attrs = isHttpsRequest(req)
+    ? 'HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'HttpOnly; SameSite=Lax';
+  const cookie = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${attrs}`;
   res.append('Set-Cookie', cookie);
 }
 
