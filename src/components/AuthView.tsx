@@ -20,8 +20,6 @@ import {
   Terminal,
   User,
 } from 'lucide-react';
-import { signInWithPopup } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import { api, type BootstrapStatus } from '../lib/api.ts';
 import type { PlatformSettings, UserPublic } from '../../shared/types.ts';
 
@@ -206,20 +204,6 @@ function MinecraftParticleField({ theme }: { theme: 'dark' | 'light' }) {
   );
 }
 
-function formatGoogleAuthError(err: unknown): string {
-  const code = (err as { code?: string })?.code || '';
-  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-    return 'Google sign-in popup was closed before completing authentication.';
-  }
-  if (code === 'auth/popup-blocked') {
-    return 'Browser blocked the Google sign-in popup. Allow popups or sign in with credentials.';
-  }
-  if (code === 'auth/unauthorized-domain') {
-    return 'This preview domain is not authorized for Google OAuth. Use username/password or add domain in Firebase.';
-  }
-  return (err as Error)?.message || 'Google sign-in failed';
-}
-
 export function AuthView({
   settings,
   activeTheme = 'dark',
@@ -244,7 +228,6 @@ export function AuthView({
 
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -268,22 +251,6 @@ export function AuthView({
     setError(null);
     if (next !== 'reset') {
       setPreviewInfo(null);
-    }
-  }
-
-  async function handleGoogleSignIn() {
-    setError(null);
-    setPreviewInfo(null);
-    setGoogleLoading(true);
-    try {
-      const cred = await signInWithPopup(auth, googleAuthProvider);
-      const idToken = await cred.user.getIdToken();
-      const res = await api.firebaseLogin(idToken);
-      onAuthenticated(res.token, res.user);
-    } catch (err) {
-      setError(formatGoogleAuthError(err));
-    } finally {
-      setGoogleLoading(false);
     }
   }
 
@@ -638,49 +605,6 @@ export function AuthView({
                 )}
               </AnimatePresence>
 
-              {(mode === 'login' || mode === 'register') && (
-                <>
-                  <motion.button
-                    type="button"
-                    whileHover={{ y: -1 }}
-                    whileTap={{ scale: 0.99 }}
-                    disabled={googleLoading || loading}
-                    onClick={handleGoogleSignIn}
-                    className="w-full py-2.5 px-4 rounded-xl bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800/90 border border-zinc-200 dark:border-zinc-700/80 text-xs font-semibold flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60 shadow-sm"
-                  >
-                    {googleLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-emerald-500 shrink-0" />
-                    ) : (
-                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                        <path
-                          fill="#4285F4"
-                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                        />
-                        <path
-                          fill="#34A853"
-                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                        />
-                        <path
-                          fill="#FBBC05"
-                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                        />
-                        <path
-                          fill="#EA4335"
-                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                        />
-                      </svg>
-                    )}
-                    <span>{googleLoading ? 'Connecting Google...' : 'Continue with Google'}</span>
-                  </motion.button>
-
-                  <div className="flex items-center gap-3 text-[11px] font-mono text-zinc-500">
-                    <div className="h-px flex-1 bg-zinc-200 dark:bg-zinc-800" />
-                    <span>or with credentials</span>
-                    <div className="h-px flex-1 bg-zinc-200 dark:bg-zinc-800" />
-                  </div>
-                </>
-              )}
-
               <AnimatePresence mode="wait">
                 <motion.form
                   key={mode}
@@ -865,7 +789,7 @@ export function AuthView({
                     type="submit"
                     whileHover={{ y: -1 }}
                     whileTap={{ scale: 0.99 }}
-                    disabled={loading || googleLoading}
+                    disabled={loading}
                     className="group w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-blue-600 hover:from-emerald-500 hover:via-teal-500 hover:to-blue-500 disabled:opacity-60 text-sm font-semibold text-white flex items-center justify-center gap-2 transition-all shadow-lg shadow-emerald-600/20"
                   >
                     {loading && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
@@ -892,6 +816,19 @@ export function AuthView({
                   </motion.button>
                 </motion.form>
               </AnimatePresence>
+
+              {mode === 'login' && (
+                <p className="text-center text-xs text-zinc-500 dark:text-zinc-400">
+                  Don&apos;t have an account?{' '}
+                  <button
+                    type="button"
+                    onClick={() => switchAuthMode('register')}
+                    className="font-semibold text-emerald-600 dark:text-emerald-400 hover:text-emerald-500 underline underline-offset-2 transition-colors"
+                  >
+                    Create one
+                  </button>
+                </p>
+              )}
 
               <div className="flex items-center justify-between text-xs text-zinc-500 pt-2 border-t border-zinc-200 dark:border-zinc-800/80">
                 {mode === 'login' ? (
