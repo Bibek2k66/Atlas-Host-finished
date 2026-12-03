@@ -257,7 +257,10 @@ export default function App() {
       .then((res) => {
         if (cancelled) return;
         if (res.authenticated && res.user) {
-          setAuthToken(res.wsToken || null);
+          const currentToken = getAuthToken();
+          if (!currentToken && res.wsToken) {
+            setAuthToken(res.wsToken);
+          }
           setUser(res.user);
           if (initialRoute.authMode) {
             setAuthViewMode(null);
@@ -270,7 +273,6 @@ export default function App() {
       })
       .catch(() => {
         if (cancelled) return;
-        setAuthToken(null);
         setUser(null);
       })
       .finally(() => {

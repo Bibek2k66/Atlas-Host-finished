@@ -31,13 +31,47 @@ import type {
   WorldEntry,
 } from '../../shared/types.ts';
 
-let memoryToken: string | null = null;
+const AUTH_TOKEN_STORAGE_KEY = 'atlas_auth_token';
+
+function readStoredToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return (
+      window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ||
+      window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ||
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy restrictions
+  }
+}
+
+let memoryToken: string | null = readStoredToken();
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
+  writeStoredToken(token);
 }
 
 export function getAuthToken(): string | null {
+  if (!memoryToken) {
+    memoryToken = readStoredToken();
+  }
   return memoryToken;
 }
 

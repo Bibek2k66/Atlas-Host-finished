@@ -1,15 +1,33 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import type { Request, Response } from 'express';
 import path from 'path';
 import type { PermissionKey, RoleDefinition, UserRole } from '../shared/types.ts';
 
-// Session signing secret: uses env var if provided, otherwise secure per-boot random secret in memory
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const secretDir = path.resolve(process.cwd(), 'data');
+  const secretFile = path.join(secretDir, '.session-secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    fs.mkdirSync(secretDir, { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
 
-export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+// Session signing secret: uses env var if provided, otherwise persisted per-install secret
+const SESSION_SECRET = resolveSessionSecret();
+
+export const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365 days (until explicit logout)
 export const SESSION_COOKIE_NAME = 'atlas_session';
 
 export interface SessionPayload {

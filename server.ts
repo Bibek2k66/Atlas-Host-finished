@@ -234,7 +234,7 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
     return;
   }
 
-  const auth = resolveAuth(token);
+  const auth = resolveAuth(bearerToken) || resolveAuth(cookieToken);
   if (auth) {
     req.authUser = auth.user;
     req.authSessionId = auth.sessionId;
@@ -926,7 +926,7 @@ async function startApplication(): Promise<void> {
     const bearerToken = extractBearerToken(req);
     const cookies = parseCookies(req.headers.cookie);
     const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
-    const auth = resolveAuth(bearerToken || cookieToken);
+    const auth = resolveAuth(bearerToken) || resolveAuth(cookieToken);
     if (!auth) {
       res.json({ authenticated: false, user: null });
       return;

@@ -19,7 +19,7 @@ import type {
   UserRole,
   UserSessionInfo,
 } from '../shared/types.ts';
-import { hashPassword, isAdminRole } from './security.ts';
+import { hashPassword, isAdminRole, SESSION_TTL_MS } from './security.ts';
 import { isSqlConfigured } from '../src/db/index.ts';
 import {
   loadDatabaseSnapshotFromPostgres,
@@ -1090,7 +1090,7 @@ class Store {
       const now = Date.now();
       s.lastActiveAt = new Date(now).toISOString();
       if (now - prevActive > 5 * 60 * 1000) {
-        s.expiresAt = new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
+        s.expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
         this.persist();
       }
     }

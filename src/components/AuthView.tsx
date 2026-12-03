@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -226,9 +226,157 @@ export function AuthView({
   const [newPassword, setNewPassword] = useState('');
   const [previewInfo, setPreviewInfo] = useState<string | null>(null);
 
+  const shouldReduceMotion = useReducedMotion();
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const entranceSoundPlayedRef = useRef(false);
+
+  useEffect(() => {
+    if (shouldReduceMotion || entranceSoundPlayedRef.current) return;
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let disposed = false;
+    let ctx: AudioContext | null = null;
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const playChord = (audioCtx: AudioContext) => {
+      if (disposed || entranceSoundPlayedRef.current) return;
+      entranceSoundPlayedRef.current = true;
+
+      const now = audioCtx.currentTime;
+      const masterGain = audioCtx.createGain();
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(750, now);
+      filter.frequency.exponentialRampToValueAtTime(2800, now + 1.8);
+      filter.frequency.exponentialRampToValueAtTime(950, now + 4.9);
+      filter.Q.setValueAtTime(0.9, now);
+
+      masterGain.gain.setValueAtTime(0.0001, now);
+      masterGain.gain.exponentialRampToValueAtTime(0.28, now + 0.7);
+      masterGain.gain.exponentialRampToValueAtTime(0.2, now + 2.6);
+      masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 4.95);
+
+      filter.connect(masterGain);
+      masterGain.connect(audioCtx.destination);
+
+      // Warm ascending Cmaj9 ambient chime matching the 5s panel fade-in
+      const notes: Array<{ freq: number; delay: number; gain: number; pan: number }> = [
+        { freq: 261.63, delay: 0.0, gain: 0.36, pan: -0.25 }, // C4
+        { freq: 392.0, delay: 0.32, gain: 0.3, pan: 0.2 }, // G4
+        { freq: 493.88, delay: 0.68, gain: 0.26, pan: -0.15 }, // B4
+        { freq: 587.33, delay: 1.08, gain: 0.24, pan: 0.25 }, // D5
+        { freq: 659.25, delay: 1.5, gain: 0.22, pan: 0.0 }, // E5
+      ];
+
+      for (const note of notes) {
+        const startAt = now + note.delay;
+        const stopAt = now + 5.0;
+
+        const oscMain = audioCtx.createOscillator();
+        oscMain.type = 'sine';
+        oscMain.frequency.setValueAtTime(note.freq, startAt);
+
+        const oscWarm = audioCtx.createOscillator();
+        oscWarm.type = 'triangle';
+        oscWarm.frequency.setValueAtTime(note.freq * 2, startAt);
+
+        const noteGain = audioCtx.createGain();
+        noteGain.gain.setValueAtTime(0.0001, startAt);
+        noteGain.gain.exponentialRampToValueAtTime(note.gain, startAt + 0.35);
+        noteGain.gain.exponentialRampToValueAtTime(0.0001, stopAt);
+
+        const warmGain = audioCtx.createGain();
+        warmGain.gain.setValueAtTime(0.0001, startAt);
+        warmGain.gain.exponentialRampToValueAtTime(note.gain * 0.18, startAt + 0.28);
+        warmGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 3.4);
+
+        if (typeof audioCtx.createStereoPanner === 'function') {
+          const panner = audioCtx.createStereoPanner();
+          panner.pan.setValueAtTime(note.pan, startAt);
+          noteGain.connect(panner);
+          panner.connect(filter);
+        } else {
+          noteGain.connect(filter);
+        }
+
+        oscMain.connect(noteGain);
+        oscWarm.connect(warmGain);
+        warmGain.connect(noteGain);
+
+        oscMain.start(startAt);
+        oscWarm.start(startAt);
+        oscMain.stop(stopAt + 0.05);
+        oscWarm.stop(stopAt + 0.05);
+      }
+
+      closeTimer = setTimeout(() => {
+        if (audioCtx.state !== 'closed') {
+          audioCtx.close().catch(() => {});
+        }
+      }, 5300);
+    };
+
+    const removeUnlockListeners = () => {
+      window.removeEventListener('pointerdown', handleUnlock);
+      window.removeEventListener('keydown', handleUnlock);
+    };
+
+    const handleUnlock = () => {
+      removeUnlockListeners();
+      if (disposed || entranceSoundPlayedRef.current) return;
+      try {
+        if (!ctx || ctx.state === 'closed') {
+          ctx = new AudioCtx();
+        }
+        ctx
+          .resume()
+          .then(() => {
+            if (ctx && ctx.state === 'running') {
+              playChord(ctx);
+            }
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore blocked audio contexts
+      }
+    };
+
+    try {
+      ctx = new AudioCtx();
+      if (ctx.state === 'running') {
+        playChord(ctx);
+      } else {
+        ctx
+          .resume()
+          .then(() => {
+            if (ctx && ctx.state === 'running') {
+              removeUnlockListeners();
+              playChord(ctx);
+            }
+          })
+          .catch(() => {});
+        window.addEventListener('pointerdown', handleUnlock, { once: true, passive: true });
+        window.addEventListener('keydown', handleUnlock, { once: true, passive: true });
+      }
+    } catch {
+      // Web Audio unavailable
+    }
+
+    return () => {
+      disposed = true;
+      removeUnlockListeners();
+      if (closeTimer) clearTimeout(closeTimer);
+      if (ctx && ctx.state !== 'closed' && !entranceSoundPlayedRef.current) {
+        ctx.close().catch(() => {});
+      }
+    };
+  }, [shouldReduceMotion]);
 
   useEffect(() => {
     setMode(initialMode);
@@ -405,9 +553,13 @@ export function AuthView({
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
           {/* Left Minecraft Hosting Identity Showcase */}
           <motion.section
-            initial={{ opacity: 0, x: -16 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
+            initial={shouldReduceMotion ? false : { opacity: 0, x: -20, filter: 'blur(6px)' }}
+            animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }}
+            transition={
+              shouldReduceMotion
+                ? { duration: 0.01 }
+                : { duration: 4.8, delay: 0.1, ease: [0.22, 1, 0.36, 1] }
+            }
             className="order-2 lg:order-1 lg:col-span-5 space-y-6 text-left"
           >
             <div className="space-y-3">
@@ -469,15 +621,30 @@ export function AuthView({
 
           {/* Right Auth Card */}
           <motion.div
-            initial={{ opacity: 0, y: 18, scale: 0.985 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+            initial={
+              shouldReduceMotion
+                ? false
+                : { opacity: 0, y: 24, scale: 0.96, filter: 'blur(8px)' }
+            }
+            animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
+            transition={
+              shouldReduceMotion
+                ? { duration: 0.01 }
+                : { duration: 5, ease: [0.22, 1, 0.36, 1] }
+            }
             className="order-1 lg:order-2 lg:col-span-7 w-full max-w-md mx-auto lg:ml-auto lg:mr-0 relative"
           >
             {/* Subtle Ambient Card Halo */}
-            <div
+            <motion.div
               aria-hidden="true"
-              className="absolute -inset-0.5 rounded-2xl bg-gradient-to-br from-emerald-500/30 via-blue-500/20 to-indigo-500/30 blur-lg opacity-60 pointer-events-none"
+              initial={shouldReduceMotion ? false : { opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 0.65, scale: 1 }}
+              transition={
+                shouldReduceMotion
+                  ? { duration: 0.01 }
+                  : { duration: 5.2, delay: 0.15, ease: [0.22, 1, 0.36, 1] }
+              }
+              className="absolute -inset-0.5 rounded-2xl bg-gradient-to-br from-emerald-500/30 via-blue-500/20 to-indigo-500/30 blur-lg pointer-events-none"
             />
 
             <div className="relative bg-white/95 dark:bg-zinc-900/90 backdrop-blur-xl border border-zinc-200/90 dark:border-zinc-800 rounded-2xl p-6 sm:p-8 space-y-5 shadow-2xl shadow-black/25">
