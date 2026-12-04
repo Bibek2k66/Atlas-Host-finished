@@ -20,10 +20,16 @@ import {
   ArrowDown,
   ArrowUp,
   Clock,
+  Lock,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import { Sparkline } from './Sparkline.tsx';
-import type { ConsoleLogLine, ServerWithMetrics } from '../../shared/types.ts';
+import {
+  formatTimeRemaining,
+  isServerTimeExpired,
+  type ConsoleLogLine,
+  type ServerWithMetrics,
+} from '../../shared/types.ts';
 
 interface ConsoleViewProps {
   server: ServerWithMetrics;
@@ -64,6 +70,7 @@ export function ConsoleView({
   const [searchQuery, setSearchQuery] = useState('');
   const [clearedBeforeId, setClearedBeforeId] = useState<string | null>(null);
   const [showActivityDrawer, setShowActivityDrawer] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [cpuHistory, setCpuHistory] = useState<number[]>([server.metrics.cpuPercent]);
   const [ramHistory, setRamHistory] = useState<number[]>([server.metrics.ramUsedMb]);
@@ -72,6 +79,13 @@ export function ConsoleView({
   ]);
 
   const logEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!server.expiresAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [server.expiresAt]);
 
   useEffect(() => {
     setCpuHistory((prev) => [...prev.slice(-23), server.metrics.cpuPercent]);
@@ -183,27 +197,46 @@ export function ConsoleView({
       : `${server.playit.customIp || '127.0.0.1'}:${server.port}`;
 
   const isRunning = server.status === 'online' || server.status === 'starting';
+  const timeExpired = isServerTimeExpired(server, nowMs);
+  const timeRemainingText = formatTimeRemaining(server.expiresAt, nowMs);
 
   return (
     <div className="space-y-5">
+      {timeExpired && (
+        <div className="px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/40 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Lock className="w-4 h-4 text-red-500 shrink-0" />
+            <span>
+              <strong>Server time limit ended.</strong> This server was stopped cleanly with zero data loss (all worlds, files, configs, and backups are preserved). Starting is blocked until an administrator adds more time.
+            </span>
+          </div>
+          <span className="font-mono text-[11px] uppercase px-2 py-0.5 rounded bg-red-500/20 text-red-400">
+            Start Blocked
+          </span>
+        </div>
+      )}
+
       {server.status === 'crashed' && (
         <div className="px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <OctagonAlert className="w-4 h-4 text-red-500 shrink-0" />
             <span>
               Server crash detected ({server.crashCount} total).{' '}
-              {server.autoRestartEnabled
-                ? 'CrashGuard auto-recovery is active and will restart automatically, or click Start.'
-                : 'Auto-recovery is disabled for this instance. Review Crash logs and click Start.'}
+              {timeExpired
+                ? 'Time limit has ended — administrator must add time before recovery start.'
+                : server.autoRestartEnabled
+                  ? 'CrashGuard auto-recovery is active and will restart automatically, or click Start.'
+                  : 'Auto-recovery is disabled for this instance. Review Crash logs and click Start.'}
             </span>
           </div>
           <button
             type="button"
-            disabled={busyPower}
+            disabled={busyPower || server.suspended || timeExpired}
+            title={timeExpired ? 'Time limit ended — administrator must add time' : 'Recover & Start'}
             onClick={() => handlePower('start')}
-            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium whitespace-nowrap"
+            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-medium whitespace-nowrap"
           >
-            Recover &amp; Start
+            {timeExpired ? 'Blocked (Time Ended)' : 'Recover & Start'}
           </button>
         </div>
       )}
@@ -219,7 +252,10 @@ export function ConsoleView({
         <div className="space-y-1">
           <div className="flex items-center gap-3">
             <h2 className="font-display text-xl font-bold tracking-tight">{server.name}</h2>
-            <span className={`text-xs font-semibold capitalize ${statusTextColor}`}>
+            <span className={`text-xs font-semibold capitalize inline-flex items-center gap-1.5 ${statusTextColor}`}>
+              {(server.status === 'online' || server.status === 'starting') && (
+                <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+              )}
               {server.status === 'hibernating' ? 'Hibernating' : server.status}
             </span>
             {server.crashCount > 0 && (
@@ -240,6 +276,22 @@ export function ConsoleView({
             <span className={wsConnected ? 'text-emerald-500' : 'text-amber-500'}>
               {wsConnected ? 'Live Stream' : 'Reconnecting'}
             </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`font-mono ${
+                timeExpired
+                  ? 'text-red-500 font-semibold'
+                  : server.expiresAt
+                    ? 'text-amber-500'
+                    : 'text-emerald-500'
+              }`}
+            >
+              {timeExpired
+                ? 'Time Limit Ended'
+                : server.expiresAt
+                  ? `Time Left: ${timeRemainingText}`
+                  : 'Permanent'}
+            </span>
           </div>
         </div>
 
@@ -247,31 +299,32 @@ export function ConsoleView({
           {server.status === 'hibernating' ? (
             <button
               type="button"
-              disabled={busyPower || server.suspended}
+              disabled={busyPower || server.suspended || timeExpired}
+              title={timeExpired ? 'Time limit ended — contact administrator to add time' : 'Wake'}
               onClick={() => handlePower('wake')}
-              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
+              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Wake</span>
+              {timeExpired ? <Lock className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+              <span>{timeExpired ? 'Start Blocked' : 'Wake'}</span>
             </button>
           ) : (
             <button
               type="button"
-              disabled={busyPower || isRunning || server.suspended}
+              disabled={busyPower || isRunning || server.suspended || timeExpired}
               onClick={() => handlePower('start')}
-              title="Start"
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
+              title={timeExpired ? 'Time limit ended — contact administrator to add time' : 'Start'}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Start</span>
+              {timeExpired ? <Lock className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+              <span>{timeExpired ? 'Start Blocked' : 'Start'}</span>
             </button>
           )}
           <button
             type="button"
-            disabled={busyPower || !isRunning || server.suspended}
+            disabled={busyPower || !isRunning || server.suspended || timeExpired}
             onClick={() => handlePower('restart')}
-            title="Restart"
-            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
+            title={timeExpired ? 'Time limit ended — contact administrator to add time' : 'Restart'}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
           >
             <RotateCw className="w-3.5 h-3.5" />
             <span>Restart</span>
@@ -540,7 +593,7 @@ export function ConsoleView({
 
           <div className="obsidian-panel rounded-xl p-4 space-y-1.5">
             <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-              <span>Uptime</span>
+              <span>Uptime &amp; Time Limit</span>
               <Clock className="w-3.5 h-3.5 text-emerald-500" />
             </div>
             <div className="font-mono text-lg font-semibold tabular-nums">
@@ -556,6 +609,21 @@ export function ConsoleView({
                   : server.autoRestartEnabled
                     ? 'CrashGuard Armed'
                     : 'CrashGuard Off'}
+            </div>
+            <div
+              className={`text-[11px] font-mono pt-1 border-t border-zinc-200 dark:border-zinc-800/80 ${
+                timeExpired
+                  ? 'text-red-500 font-semibold'
+                  : server.expiresAt
+                    ? 'text-amber-500'
+                    : 'text-emerald-500'
+              }`}
+            >
+              {timeExpired
+                ? 'Limit Ended · Admin Time Required'
+                : server.expiresAt
+                  ? `Remaining: ${timeRemainingText}`
+                  : 'Time Limit: Permanent'}
             </div>
           </div>
 

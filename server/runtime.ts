@@ -20,6 +20,7 @@ import type {
   SoftwareCatalogItem,
   WSMessage,
 } from '../shared/types.ts';
+import { isServerTimeExpired } from '../shared/types.ts';
 import {
   applySoftwareSwitch,
   buildJvmFlags,
@@ -42,6 +43,7 @@ import {
   writeWhitelist,
 } from './provisioning.ts';
 import { isAdminRole } from './security.ts';
+import { sendMailViaSmtp } from './mailer.ts';
 import { compareMcVersionsDesc, SERVERS_ROOT, store } from './store.ts';
 import {
   ensurePlayitBinary,
@@ -328,31 +330,71 @@ class RuntimeManager {
     return entry;
   }
 
-  public sendSystemEmail(opts: {
+  public async sendSystemEmail(opts: {
     to: string;
+    from?: string;
     subject: string;
     template: string;
     previewBody: string;
+    loggedPreviewBody?: string;
+    htmlBody?: string;
   }) {
     const settings = store.getSettings();
-    const hasValidRecipient = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.to.trim());
-    const status: 'sent' | 'failed' = hasValidRecipient ? 'sent' : 'failed';
+    const recipient = opts.to.trim();
+    const hasValidRecipient = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient);
+    const rawSender = (opts.from || settings.smtp?.senderEmail || 'noreply@atlashost.local').trim();
+    const fromAddress = rawSender.includes('@') ? rawSender : 'noreply@atlashost.local';
+    const fullSubject = `[${settings.panelName}] ${opts.subject}`;
+    const safePreview =
+      opts.loggedPreviewBody ||
+      opts.previewBody.replace(
+        /(One-Time Verification Code \(OTP\):\s*)(\d{6})/gi,
+        '$1******'
+      );
+
+    if (!hasValidRecipient) {
+      return store.logEmail({
+        to: recipient,
+        from: fromAddress,
+        subject: fullSubject,
+        template: opts.template,
+        status: 'failed',
+        error: 'Invalid recipient email address',
+        previewBody: safePreview,
+      });
+    }
+
+    const result = await sendMailViaSmtp({
+      smtp: settings.smtp,
+      panelName: settings.panelName,
+      to: recipient,
+      fromAddress,
+      subject: fullSubject,
+      textBody: opts.previewBody,
+      htmlBody: opts.htmlBody,
+    });
+
     const rec = store.logEmail({
-      to: opts.to,
-      subject: `[${settings.panelName}] ${opts.subject}`,
+      to: recipient,
+      from: fromAddress,
+      subject: fullSubject,
       template: opts.template,
-      status,
-      error: status === 'failed' ? 'Invalid recipient email address' : undefined,
-      previewBody: opts.previewBody,
+      status: result.ok ? 'sent' : 'failed',
+      error: result.ok ? undefined : result.error,
+      previewBody: safePreview,
     });
     return rec;
   }
 
-  public retryEmailLog(emailLogId: string) {
+  public async retryEmailLog(emailLogId: string) {
     const found = store.getEmailLogs().find((e) => e.id === emailLogId);
     if (!found) throw new Error('Email log not found');
+    if (found.template === 'password_reset_otp' || found.template === 'email_verification') {
+      throw new Error('For security, OTP emails cannot be re-sent from logs. Request a new code.');
+    }
     return this.sendSystemEmail({
       to: found.to,
+      from: found.from,
       subject: found.subject.replace(/^\[[^\]]+\]\s*/, ''),
       template: found.template,
       previewBody: found.previewBody,
@@ -447,6 +489,12 @@ class RuntimeManager {
         ? Math.max(0, Date.now() - new Date(server.hibernatedAt).getTime())
         : 0;
 
+    const timeExpired = isServerTimeExpired(server);
+    const timeRemainingMs =
+      server.expiresAt && Number.isFinite(new Date(server.expiresAt).getTime())
+        ? Math.max(0, new Date(server.expiresAt).getTime() - Date.now())
+        : null;
+
     return {
       cpuPercent:
         server.status === 'online' || server.status === 'starting'
@@ -468,6 +516,8 @@ class RuntimeManager {
       hibernationThresholdMs: this.getHibernationThresholdMs(),
       hibernationElapsedMs,
       hibernationDeleteThresholdMs: this.getHibernationDeleteThresholdMs(),
+      isTimeExpired: timeExpired,
+      timeRemainingMs,
     };
   }
 
@@ -647,7 +697,7 @@ class RuntimeManager {
       auditLogs: store.getAuditLogs(),
       emailLogs: store.getEmailLogs(),
       announcements: store.getAnnouncements(),
-      tickets: store.getTickets(),
+      tickets: [...store.getTickets()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       sessions: store.getSessions(),
       deletionHistory: store.getDeletionHistory(),
       backgroundTasks: [
@@ -924,7 +974,12 @@ class RuntimeManager {
   }
 
   private startWakeListener(server: ServerRecord): void {
-    if (this.wakeListeners.has(server.id) || !store.getSettings().wakeOnJoinEnabled || server.suspended) {
+    if (
+      this.wakeListeners.has(server.id) ||
+      !store.getSettings().wakeOnJoinEnabled ||
+      server.suspended ||
+      isServerTimeExpired(server)
+    ) {
       return;
     }
 
@@ -1013,6 +1068,9 @@ class RuntimeManager {
     if (!server) throw new Error('Server not found');
     if (server.suspended) {
       throw new Error('Server is suspended and cannot be started until unsuspended by an administrator');
+    }
+    if (isServerTimeExpired(server)) {
+      throw new Error('Server time limit has ended. An administrator must add more time before this server can start.');
     }
 
     this.stopWakeListener(serverId);
@@ -1445,6 +1503,14 @@ class RuntimeManager {
   }
 
   public restartServer(serverId: string, actor: string = 'system'): ServerWithMetrics {
+    const server = store.getServerById(serverId);
+    if (!server) throw new Error('Server not found');
+    if (isServerTimeExpired(server)) {
+      if (server.status === 'online' || server.status === 'starting') {
+        this.stopServer(serverId, false, false, 'TimeLimit');
+      }
+      throw new Error('Server time limit has ended. An administrator must add more time before this server can start.');
+    }
     this.stopServer(serverId, false, false, actor);
     return this.startServer(serverId, 'start', undefined, actor);
   }
@@ -1494,11 +1560,11 @@ class RuntimeManager {
     }
 
     const settings = store.getSettings();
-    if (settings.autoCrashRecovery && updated.autoRestartEnabled && !updated.suspended) {
+    if (settings.autoCrashRecovery && updated.autoRestartEnabled && !updated.suspended && !isServerTimeExpired(updated)) {
       this.appendLog(serverId, 'SYSTEM', 'CrashGuard', 'Auto crash recovery scheduled in 3 seconds...');
       setTimeout(() => {
         const check = store.getServerById(serverId);
-        if (check && check.status === 'crashed' && !check.suspended) {
+        if (check && check.status === 'crashed' && !check.suspended && !isServerTimeExpired(check)) {
           this.startServer(serverId, 'recovery', undefined, 'CrashGuard');
         }
       }, 3000);
@@ -1591,6 +1657,9 @@ class RuntimeManager {
     const server = store.getServerById(serverId);
     if (!server) throw new Error('Server not found');
     if (server.suspended) throw new Error('Server is suspended');
+    if (isServerTimeExpired(server)) {
+      throw new Error('Server time limit has ended. An administrator must add more time to start.');
+    }
 
     const cleanName = playerName.trim().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16) || 'Player';
     const bans = readBannedPlayers(serverId);
@@ -1972,10 +2041,11 @@ class RuntimeManager {
         }
       }
 
-      // 2. 7-Day Offline Inactivity Policy
+      // 2. 7-Day Offline Inactivity Policy (preserve time-limit expired servers without data loss)
       if (
         settings.offlinePolicyEnabled &&
         !server.excludeFromInactivity &&
+        !isServerTimeExpired(server, now) &&
         server.status === 'offline' &&
         server.lastOfflineAt
       ) {
@@ -2039,6 +2109,58 @@ class RuntimeManager {
     const deleteThresholdMs = this.getHibernationDeleteThresholdMs();
 
     for (const server of [...store.getServers()]) {
+      if (isServerTimeExpired(server, now)) {
+        this.stopWakeListener(server.id);
+
+        if (server.status === 'online' || server.status === 'starting') {
+          this.appendLog(
+            server.id,
+            'SYSTEM',
+            'TimeLimit',
+            'Server time limit ended. Saving all world and file data cleanly (zero data loss)...'
+          );
+          this.stopServer(server.id, false, false, 'TimeLimit');
+          this.recordServerActivity(
+            server.id,
+            'Time Limit Ended',
+            'TimeLimit',
+            'Automatically stopped with full data preservation. Waiting for admin time renewal.'
+          );
+        } else if (server.status === 'hibernating') {
+          const updated = store.updateServer(server.id, {
+            status: 'offline',
+            hibernatedAt: null,
+            lastOfflineAt: new Date(now).toISOString(),
+          });
+          if (updated) {
+            this.broadcast({
+              type: 'server:update',
+              serverId: server.id,
+              payload: this.enrichServer(updated),
+            });
+          }
+        }
+
+        if (!server.timeLimitExpiredNotified) {
+          const updatedFlag = store.updateServer(server.id, { timeLimitExpiredNotified: true });
+          this.emitUserNotification({
+            userId: server.ownerId,
+            type: 'time_limit_expired',
+            title: `Time Limit Ended: ${server.name}`,
+            message: `Your server "${server.name}" has reached its active time limit and was safely stopped with all worlds and files preserved. An administrator must add time before it can start again.`,
+            serverId: server.id,
+          });
+          if (updatedFlag) {
+            this.broadcast({
+              type: 'server:update',
+              serverId: server.id,
+              payload: this.enrichServer(updatedFlag),
+            });
+          }
+        }
+        continue;
+      }
+
       if (server.status === 'online' || server.status === 'starting') {
         const session = this.sessions.get(server.id);
         if (session?.childProcess?.pid) {

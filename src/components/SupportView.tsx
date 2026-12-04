@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, LifeBuoy, Plus, Send, X } from 'lucide-react';
+import { BookOpen, LifeBuoy, Plus, RefreshCw, Send, X } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import type { DocArticle, FaqItem, SupportTicket } from '../../shared/types.ts';
+import type { DocArticle, FaqItem, SupportTicket, UserPublic } from '../../shared/types.ts';
 
 interface SupportViewProps {
+  user?: UserPublic;
+  refreshKey?: number;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-export function SupportView({ onNotify }: SupportViewProps) {
+export function SupportView({ user, refreshKey = 0, onNotify }: SupportViewProps) {
+  const isStaff = Boolean(user && user.role !== 'user');
   const [subTab, setSubTab] = useState<'tickets' | 'docs' | 'faqs'>('tickets');
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [docs, setDocs] = useState<DocArticle[]>([]);
@@ -25,10 +28,13 @@ export function SupportView({ onNotify }: SupportViewProps) {
   const [replyText, setReplyText] = useState('');
   const [busy, setBusy] = useState(false);
 
-  async function loadAll() {
-    setLoading(true);
+  async function loadAll(silent = false) {
+    if (!silent) setLoading(true);
     try {
-      const [tRes, cRes] = await Promise.all([api.getTickets(), api.getPublicContent()]);
+      const [tRes, cRes] = await Promise.all([
+        api.getTickets(isStaff ? 'all' : undefined),
+        api.getPublicContent(),
+      ]);
       setTickets(tRes.tickets);
       setDocs(cRes.docs);
       setFaqs(cRes.faqs);
@@ -36,15 +42,21 @@ export function SupportView({ onNotify }: SupportViewProps) {
         setSelectedTicketId(tRes.tickets[0].id);
       }
     } catch (err) {
-      onNotify((err as Error).message, true);
+      if (!silent) onNotify((err as Error).message, true);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    void loadAll(false);
+  }, [isStaff]);
+
+  useEffect(() => {
+    if (refreshKey > 0) {
+      void loadAll(true);
+    }
+  }, [refreshKey]);
 
   async function handleCreateTicket(e: React.FormEvent) {
     e.preventDefault();
@@ -137,14 +149,24 @@ export function SupportView({ onNotify }: SupportViewProps) {
           </div>
 
           {subTab === 'tickets' && (
-            <button
-              type="button"
-              onClick={() => setShowNewForm((v) => !v)}
-              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              {showNewForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-              <span>{showNewForm ? 'Cancel' : 'New Ticket'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void loadAll(false)}
+                title="Refresh tickets"
+                className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowNewForm((v) => !v)}
+                className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {showNewForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                <span>{showNewForm ? 'Cancel' : 'New Ticket'}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -263,7 +285,7 @@ export function SupportView({ onNotify }: SupportViewProps) {
                     </div>
                     <div className="text-xs font-semibold mt-1 truncate">{t.subject}</div>
                     <div className="text-[11px] text-zinc-500 mt-0.5 capitalize">
-                      {t.category} · {new Date(t.updatedAt).toLocaleDateString()}
+                      {t.username} · {t.category} · {new Date(t.updatedAt).toLocaleDateString()}
                     </div>
                   </button>
                 ))}
@@ -278,7 +300,7 @@ export function SupportView({ onNotify }: SupportViewProps) {
                           {activeTicket.subject}
                         </h3>
                         <div className="text-xs text-zinc-500 font-mono">
-                          #{activeTicket.id.slice(0, 8)} · {activeTicket.category} ·{' '}
+                          #{activeTicket.id.slice(0, 8)} · Raised by {activeTicket.username} · {activeTicket.category} ·{' '}
                           {activeTicket.priority} priority
                         </div>
                       </div>

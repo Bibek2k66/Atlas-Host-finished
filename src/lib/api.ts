@@ -25,6 +25,7 @@ import type {
   ServerWithMetrics,
   SoftwareCatalogItem,
   SupportTicket,
+  TimeLimitPreset,
   UserPublic,
   UserRole,
   UserSessionInfo,
@@ -32,18 +33,31 @@ import type {
 } from '../../shared/types.ts';
 
 const AUTH_TOKEN_STORAGE_KEY = 'atlas_auth_token';
+const WINDOW_NAME_PREFIX = '__atlas_sess__:';
 
 function readStoredToken(): string | null {
   if (typeof window === 'undefined') return null;
   try {
-    return (
-      window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ||
-      window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ||
-      null
-    );
+    const val = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    if (val) return val;
   } catch {
-    return null;
+    // Ignore localStorage restrictions
   }
+  try {
+    const val = window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    if (val) return val;
+  } catch {
+    // Ignore sessionStorage restrictions
+  }
+  try {
+    if (typeof window.name === 'string' && window.name.startsWith(WINDOW_NAME_PREFIX)) {
+      const val = window.name.slice(WINDOW_NAME_PREFIX.length);
+      if (val) return val;
+    }
+  } catch {
+    // Ignore window.name access issues
+  }
+  return null;
 }
 
 function writeStoredToken(token: string | null): void {
@@ -51,13 +65,29 @@ function writeStoredToken(token: string | null): void {
   try {
     if (token) {
       window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
-      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
     } else {
       window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage quota / privacy restrictions
+  }
+  try {
+    if (token) {
+      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
       window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     }
   } catch {
-    // Ignore storage quota / privacy restrictions
+    // Ignore sessionStorage quota / privacy restrictions
+  }
+  try {
+    if (token) {
+      window.name = `${WINDOW_NAME_PREFIX}${token}`;
+    } else if (typeof window.name === 'string' && window.name.startsWith(WINDOW_NAME_PREFIX)) {
+      window.name = '';
+    }
+  } catch {
+    // Ignore window.name issues
   }
 }
 
@@ -78,8 +108,9 @@ export function getAuthToken(): string | null {
 async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'XMLHttpRequest');
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -105,8 +136,9 @@ export async function downloadWithAuth(
 ): Promise<void> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'XMLHttpRequest');
-  if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -176,7 +208,6 @@ export const api = {
       token: string;
       user: UserPublic;
       verificationCodeSent?: boolean;
-      verificationPreviewCode?: string;
     }>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -187,16 +218,20 @@ export const api = {
       body: JSON.stringify({ identifier, code }),
     }),
   resendVerification: () =>
-    apiRequest<{ ok: boolean; verificationPreviewCode?: string }>('/api/auth/resend-verification', {
+    apiRequest<{ ok: boolean; message?: string }>('/api/auth/resend-verification', {
       method: 'POST',
     }),
   forgotPassword: (email: string) =>
-    apiRequest<{ ok: boolean; message: string; resetPreviewCode?: string }>('/api/auth/forgot-password', {
+    apiRequest<{
+      ok: boolean;
+      message: string;
+      fromAddress?: string;
+    }>('/api/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email }),
     }),
   resetPassword: (payload: { email: string; code: string; newPassword: string }) =>
-    apiRequest<{ ok: boolean }>('/api/auth/reset-password', {
+    apiRequest<{ ok: boolean; message?: string }>('/api/auth/reset-password', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -299,6 +334,7 @@ export const api = {
     version: string;
     startupCommand?: string;
     envVars?: Record<string, string>;
+    timeLimitPreset?: TimeLimitPreset;
   }) =>
     apiRequest<{ server: ServerWithMetrics }>('/api/servers', {
       method: 'POST',
@@ -746,11 +782,23 @@ export const api = {
     diskLimitMb?: number;
     startupCommand?: string;
     sendEmailDetails?: boolean;
+    timeLimitPreset?: TimeLimitPreset;
   }) =>
     apiRequest<{ server: ServerWithMetrics; snapshot: AdminNodeSnapshot }>('/api/admin/servers', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  adminUpdateServerTimeLimit: (
+    id: string,
+    payload: { timeLimitPreset: TimeLimitPreset; mode?: 'add' | 'set' }
+  ) =>
+    apiRequest<{ server: ServerWithMetrics; snapshot: AdminNodeSnapshot }>(
+      `/api/admin/servers/${encodeURIComponent(id)}/time-limit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
   adminServerPower: (id: string, action: 'start' | 'stop' | 'restart' | 'wake' | 'force-stop' | 'kill') =>
     apiRequest<AdminNodeSnapshot>(`/api/admin/servers/${id}/power`, {
       method: 'POST',
@@ -867,7 +915,11 @@ export const api = {
     }),
   adminDeleteDoc: (id: string) =>
     apiRequest<{ docs: DocArticle[] }>(`/api/admin/docs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  updateAdminSettings: (payload: Partial<PlatformSettings>) =>
+  updateAdminSettings: (
+    payload: Omit<Partial<PlatformSettings>, 'smtp'> & {
+      smtp?: Partial<PlatformSettings['smtp']> & { password?: string; clearPassword?: boolean };
+    }
+  ) =>
     apiRequest<{ settings: PlatformSettings; snapshot: AdminNodeSnapshot }>('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { motion, useReducedMotion } from 'motion/react';
 import {
   Terminal,
   FolderOpen,
@@ -201,12 +201,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialRoute.tab);
   const [consoleLogs, setConsoleLogs] = useState<Record<string, ConsoleLogLine[]>>({});
   const [adminSnapshot, setAdminSnapshot] = useState<AdminNodeSnapshot | null>(null);
+  const [supportUpdateTick, setSupportUpdateTick] = useState(0);
   const [wsConnected, setWsConnected] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
   const [uploadJobs, setUploadJobs] = useState<UploadJobSnapshot[]>([]);
 
+  const shouldReduceMotion = useReducedMotion();
   const wsRef = useRef<WebSocket | null>(null);
   const activeServer = servers.find((s) => s.id === selectedServerId) || servers[0] || null;
   const activeTheme = localThemeOverride || settings.themeMode || 'dark';
@@ -252,34 +254,47 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .session()
-      .then((res) => {
+
+    async function restoreSession() {
+      const delays = [0, 450, 900];
+      for (let i = 0; i < delays.length; i++) {
         if (cancelled) return;
-        if (res.authenticated && res.user) {
-          const currentToken = getAuthToken();
-          if (!currentToken && res.wsToken) {
-            setAuthToken(res.wsToken);
-          }
-          setUser(res.user);
-          if (initialRoute.authMode) {
-            setAuthViewMode(null);
-            pushPath('/');
-          }
-        } else {
-          setAuthToken(null);
-          setUser(null);
+        if (delays[i] > 0) {
+          await new Promise((r) => setTimeout(r, delays[i]));
         }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setUser(null);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setAuthInitializing(false);
+        try {
+          const res = await api.session();
+          if (cancelled) return;
+          if (res.authenticated && res.user) {
+            const currentToken = getAuthToken();
+            if (!currentToken && res.wsToken) {
+              setAuthToken(res.wsToken);
+            } else if (currentToken) {
+              setAuthToken(currentToken);
+            }
+            setUser(res.user);
+            if (initialRoute.authMode) {
+              setAuthViewMode(null);
+              pushPath('/');
+            }
+          } else {
+            setAuthToken(null);
+            setUser(null);
+          }
+          if (!cancelled) {
+            setAuthInitializing(false);
+          }
+          return;
+        } catch {
+          if (i === delays.length - 1 && !cancelled) {
+            setAuthInitializing(false);
+          }
         }
-      });
+      }
+    }
+
+    void restoreSession();
+
     return () => {
       cancelled = true;
     };
@@ -470,6 +485,8 @@ export default function App() {
                 .then((res) => setAnnouncements(res.announcements))
                 .catch(() => {});
             }
+          } else if (msg.type === 'support:update') {
+            setSupportUpdateTick((c) => c + 1);
           }
         } catch {
           // Ignore malformed WS message
@@ -660,7 +677,20 @@ export default function App() {
   const brandTail = nameParts.slice(1).join(' ');
 
   return (
-    <div className="min-h-screen obsidian-ambient-bg text-zinc-900 dark:text-zinc-100 flex">
+    <div className="relative min-h-screen obsidian-ambient-bg text-zinc-900 dark:text-zinc-100 flex overflow-x-hidden">
+      {/* Continuous ambient telemetry orbs inside the panel */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+        <div className="panel-aurora-a absolute -top-24 -left-20 w-96 h-96 rounded-full bg-blue-500/10 blur-3xl" />
+        <div className="panel-aurora-b absolute -bottom-24 right-[8%] w-[28rem] h-[28rem] rounded-full bg-emerald-500/10 blur-3xl" />
+        {!shouldReduceMotion && (
+          <motion.div
+            className="absolute top-1/3 left-1/2 w-72 h-72 rounded-full bg-indigo-500/10 blur-3xl"
+            animate={{ x: [-40, 40, -40], y: [-24, 24, -24], opacity: [0.25, 0.55, 0.25] }}
+            transition={{ duration: 15, repeat: Infinity, ease: 'easeInOut' }}
+          />
+        )}
+      </div>
+
       {/* AxoraCloud Sidebar */}
       <aside
         className={`fixed inset-y-0 left-0 z-40 ${
@@ -676,7 +706,7 @@ export default function App() {
               onClick={() => navigateTo('overview')}
               className="flex items-center gap-2.5 min-w-0 text-left"
             >
-              <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 border border-blue-400/30 flex items-center justify-center shrink-0 overflow-hidden shadow-md shadow-blue-600/20">
+              <div className="panel-logo-halo w-8 h-8 rounded-lg bg-gradient-to-tr from-blue-600 to-indigo-600 border border-blue-400/30 flex items-center justify-center shrink-0 overflow-hidden shadow-md shadow-blue-600/20">
                 {settings.panelLogo ? (
                   <img src={settings.panelLogo} alt={settings.panelName} className="w-full h-full object-cover" />
                 ) : (
@@ -933,9 +963,13 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 border-b border-zinc-200 dark:border-zinc-800/80 bg-white/85 dark:bg-zinc-950/85 backdrop-blur-md px-6 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-3 min-w-0">
+      <div className="relative z-10 flex-1 flex flex-col min-w-0">
+        <header className="relative overflow-hidden h-16 border-b border-zinc-200 dark:border-zinc-800/80 bg-white/85 dark:bg-zinc-950/85 backdrop-blur-md px-6 flex items-center justify-between gap-6">
+          <div
+            aria-hidden="true"
+            className="panel-header-beam pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-blue-500/10 to-transparent"
+          />
+          <div className="relative flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
@@ -944,8 +978,18 @@ export default function App() {
               <Menu className="w-4 h-4" />
             </button>
             <div className="flex items-center gap-2 text-xs text-zinc-500 truncate">
-              <span className="font-mono text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
-                {settings.panelName}
+              <span className="inline-flex items-center gap-2 font-mono text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                  {wsConnected && !shouldReduceMotion && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-2 w-2 ${
+                      wsConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                  />
+                </span>
+                <span>{settings.panelName}</span>
               </span>
               {breadcrumbTrail.map((crumb, idx) => (
                 <React.Fragment key={crumb + idx}>
@@ -964,7 +1008,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="relative flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={handleToggleTheme}
@@ -1081,7 +1125,9 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'support' && <SupportView onNotify={notify} />}
+            {activeTab === 'support' && (
+              <SupportView user={user} refreshKey={supportUpdateTick} onNotify={notify} />
+            )}
 
             {(activeTab === 'admin-node' || activeTab === 'admin-deploy') && staff && (
               <AdminNodeView
@@ -1099,7 +1145,7 @@ export default function App() {
                   setLocalThemeOverride(null);
                 }}
                 onUserUpdated={(newToken, updatedUser) => {
-                  setAuthToken(newToken);
+                  if (newToken) setAuthToken(newToken);
                   setUser(updatedUser);
                 }}
                 onInspectServer={(srv) => {

@@ -16,6 +16,7 @@ import {
   Package,
   Play,
   Plus,
+  RefreshCw,
   RotateCw,
   Search,
   Send,
@@ -31,18 +32,22 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import type {
-  AdminNodeSnapshot,
-  AnnouncementItem,
-  MinecraftEdition,
-  PermissionKey,
-  PlatformSettings,
-  RoleDefinition,
-  ServerSoftware,
-  ServerWithMetrics,
-  SupportTicket,
-  UserPublic,
-  UserRole,
+import { TimeLimitSelector } from './TimeLimitSelector.tsx';
+import {
+  formatTimeRemaining,
+  isServerTimeExpired,
+  type AdminNodeSnapshot,
+  type AnnouncementItem,
+  type MinecraftEdition,
+  type PermissionKey,
+  type PlatformSettings,
+  type RoleDefinition,
+  type ServerSoftware,
+  type ServerWithMetrics,
+  type SupportTicket,
+  type TimeLimitPreset,
+  type UserPublic,
+  type UserRole,
 } from '../../shared/types.ts';
 
 type AdminSubTab =
@@ -133,6 +138,7 @@ export function AdminNodeView({
     ramLimitMb: number;
     cpuCores: number;
     diskLimitMb: number;
+    timeLimitPreset: TimeLimitPreset;
     sendEmailDetails: boolean;
   }>({
     name: '',
@@ -144,6 +150,7 @@ export function AdminNodeView({
     ramLimitMb: 4096,
     cpuCores: 2,
     diskLimitMb: 10240,
+    timeLimitPreset: 'permanent',
     sendEmailDetails: true,
   });
 
@@ -157,6 +164,13 @@ export function AdminNodeView({
     nodeId: string;
     ownerEmailOrId: string;
   } | null>(null);
+
+  // Admin add/extend server time limit panel
+  const [timeLimitServer, setTimeLimitServer] = useState<ServerWithMetrics | null>(null);
+  const [timeLimitPresetDraft, setTimeLimitPresetDraft] = useState<TimeLimitPreset>('1mo');
+  const [timeLimitMode, setTimeLimitMode] = useState<'add' | 'set'>('add');
+  const [savingTimeLimit, setSavingTimeLimit] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Add Node form
   const [showAddNode, setShowAddNode] = useState(false);
@@ -211,6 +225,7 @@ export function AdminNodeView({
   // Ticket reply
   const [selectedTicket, setSelectedTicket] = useState<SupportTicket | null>(null);
   const [ticketReply, setTicketReply] = useState('');
+  const [ticketFilter, setTicketFilter] = useState<'all' | SupportTicket['status']>('all');
 
   // Blocked plugin slug input
   const [blockedSlugInput, setBlockedSlugInput] = useState('');
@@ -236,6 +251,12 @@ export function AdminNodeView({
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
+
+  useEffect(() => {
+    if (subTab === 'comms') {
+      fetchNodeSnapshot();
+    }
+  }, [subTab]);
 
   useEffect(() => {
     if (initialOpenCreateServer) {
@@ -269,6 +290,14 @@ export function AdminNodeView({
       window.clearTimeout(timer);
     };
   }, [serverCreateForm.ownerEmailOrId, showCreateServer]);
+
+  const hasTimedServers = Boolean(liveSnapshot?.servers.some((s) => Boolean(s.expiresAt)));
+  useEffect(() => {
+    if (!hasTimedServers) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasTimedServers]);
 
   if (loading && !liveSnapshot) {
     return (
@@ -399,10 +428,34 @@ export function AdminNodeView({
         ownerEmailOrId: '',
         ramLimitMb: 4096,
         diskLimitMb: 10240,
+        timeLimitPreset: 'permanent',
       });
       onNotify(`Provisioned and assigned "${res.server.name}" to ${res.server.ownerUsername}`);
     } catch (err) {
       onNotify((err as Error).message, true);
+    }
+  }
+
+  async function handleSaveServerTimeLimit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!timeLimitServer) return;
+    setSavingTimeLimit(true);
+    try {
+      const res = await api.adminUpdateServerTimeLimit(timeLimitServer.id, {
+        timeLimitPreset: timeLimitPresetDraft,
+        mode: timeLimitMode,
+      });
+      onSnapshotUpdate(res.snapshot);
+      setTimeLimitServer(null);
+      onNotify(
+        timeLimitPresetDraft === 'permanent'
+          ? `Set "${res.server.name}" to Permanent (no time limit).`
+          : `Updated time limit for "${res.server.name}" (${res.server.timeLimitLabel || timeLimitPresetDraft}).`
+      );
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setSavingTimeLimit(false);
     }
   }
 
@@ -482,7 +535,11 @@ export function AdminNodeView({
             { id: 'nodes' as const, label: `Nodes (${clusterNodes.length})`, icon: <HardDrive className="w-3.5 h-3.5" /> },
             { id: 'users' as const, label: `Users & RBAC (${users.length})`, icon: <Users className="w-3.5 h-3.5" /> },
             { id: 'policies' as const, label: 'Catalog & Plugins', icon: <Package className="w-3.5 h-3.5" /> },
-            { id: 'comms' as const, label: 'Tickets, Email & Banners', icon: <Megaphone className="w-3.5 h-3.5" /> },
+            {
+              id: 'comms' as const,
+              label: `Tickets (${tickets.length}) & Comms`,
+              icon: <Megaphone className="w-3.5 h-3.5" />,
+            },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -569,6 +626,24 @@ export function AdminNodeView({
               </div>
             </div>
           </div>
+
+          {tickets.filter((t) => t.status === 'open').length > 0 && (
+            <div className="obsidian-panel border-blue-500/40 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5">
+                <LifeBuoy className="w-4 h-4 text-blue-500 shrink-0" />
+                <span>
+                  <strong>{tickets.filter((t) => t.status === 'open').length} open support ticket(s)</strong> raised by users ({tickets.length} total).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('comms')}
+                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium"
+              >
+                View Support Queue
+              </button>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="obsidian-panel rounded-xl overflow-hidden">
@@ -919,6 +994,15 @@ export function AdminNodeView({
                     </div>
                   </div>
 
+                  {/* Time Limit Selection Section (5m, 30m, 1d, 15d, 1-12mo, Permanent) */}
+                  <TimeLimitSelector
+                    value={serverCreateForm.timeLimitPreset}
+                    onChange={(preset) =>
+                      setServerCreateForm({ ...serverCreateForm, timeLimitPreset: preset })
+                    }
+                    title="Select Server Time Limit"
+                  />
+
                   {/* Final Actions */}
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-200 dark:border-zinc-800">
                     <div className="flex flex-wrap items-center gap-4">
@@ -1054,6 +1138,90 @@ export function AdminNodeView({
             </form>
           )}
 
+          {timeLimitServer && (
+            <form
+              onSubmit={handleSaveServerTimeLimit}
+              className="obsidian-panel border-amber-500/40 rounded-xl p-5 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-bold flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-amber-500" />
+                    <span>Add / Update Server Time Limit — {timeLimitServer.name}</span>
+                  </h3>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                    Current status:{' '}
+                    <span className="font-mono font-semibold text-zinc-200">
+                      {isServerTimeExpired(timeLimitServer, nowMs)
+                        ? 'Expired (Start blocked · Zero data lost)'
+                        : timeLimitServer.expiresAt
+                          ? `Remaining ${formatTimeRemaining(timeLimitServer.expiresAt, nowMs)} (ends ${new Date(timeLimitServer.expiresAt).toLocaleString()})`
+                          : 'Permanent (No Limit)'}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setTimeLimitMode('add')}
+                    className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                      timeLimitMode === 'add'
+                        ? 'bg-amber-600 text-white'
+                        : 'text-zinc-500 hover:text-zinc-200'
+                    }`}
+                  >
+                    Add Time
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTimeLimitMode('set')}
+                    className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                      timeLimitMode === 'set'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-zinc-500 hover:text-zinc-200'
+                    }`}
+                  >
+                    Reset From Now
+                  </button>
+                </div>
+              </div>
+
+              <TimeLimitSelector
+                value={timeLimitPresetDraft}
+                onChange={setTimeLimitPresetDraft}
+                title="Select Time Limit to Add"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                <p className="text-[11px] text-emerald-500">
+                  Zero data loss guarantee: worlds, files, configs, and backups remain completely intact.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTimeLimitServer(null)}
+                    className="px-3.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingTimeLimit}
+                    className="px-5 py-2 rounded-lg bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 disabled:opacity-50 text-xs font-semibold text-white shadow-md shadow-amber-600/20"
+                  >
+                    {savingTimeLimit
+                      ? 'Applying Time...'
+                      : timeLimitPresetDraft === 'permanent'
+                        ? 'Make Permanent'
+                        : timeLimitMode === 'add'
+                          ? 'Add Time to Server'
+                          : 'Set New Time Limit'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
           <div className="obsidian-panel rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -1061,13 +1229,15 @@ export function AdminNodeView({
                   <tr className="border-b border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500 bg-zinc-50 dark:bg-zinc-900/90">
                     <th className="py-2.5 px-4 font-medium">Server &amp; Node</th>
                     <th className="py-2.5 px-3 font-medium">Owner</th>
-                    <th className="py-2.5 px-3 font-medium">Status &amp; Policy</th>
+                    <th className="py-2.5 px-3 font-medium">Status &amp; Time Limit</th>
                     <th className="py-2.5 px-3 font-medium text-right">Resources</th>
                     <th className="py-2.5 px-4 font-medium text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800/60 text-xs">
-                  {servers.map((srv) => (
+                  {servers.map((srv) => {
+                    const srvTimeExpired = isServerTimeExpired(srv, nowMs);
+                    return (
                     <tr key={srv.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900/70">
                       <td className="py-2.5 px-4">
                         <div className="font-medium">{srv.name}</div>
@@ -1078,6 +1248,17 @@ export function AdminNodeView({
                       <td className="py-2.5 px-3">{srv.ownerUsername}</td>
                       <td className="py-2.5 px-3">
                         <div className="capitalize font-medium">{srv.status}</div>
+                        {srvTimeExpired ? (
+                          <div className="text-[11px] text-red-500 font-mono font-semibold">
+                            Time Limit Ended · Blocked
+                          </div>
+                        ) : srv.expiresAt ? (
+                          <div className="text-[11px] text-amber-500 font-mono">
+                            Time Left: {formatTimeRemaining(srv.expiresAt, nowMs)}
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-emerald-500 font-mono">Permanent</div>
+                        )}
                         {srv.scheduledDeletionAt && (
                           <div className="text-[11px] text-red-500 font-mono">
                             Deletes {new Date(srv.scheduledDeletionAt).toLocaleDateString()}
@@ -1100,6 +1281,23 @@ export function AdminNodeView({
                           >
                             <ExternalLink className="w-3 h-3" />
                             <span>Open</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTimeLimitServer(srv);
+                              setTimeLimitPresetDraft(srv.timeLimitPreset || '1mo');
+                              setTimeLimitMode('add');
+                            }}
+                            title="Add / Update Time Limit"
+                            className={`px-2 py-1 rounded border text-[11px] inline-flex items-center gap-1 ${
+                              srvTimeExpired
+                                ? 'border-red-500/50 text-red-400 bg-red-500/10'
+                                : 'border-amber-500/40 text-amber-400'
+                            }`}
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>Add Time</span>
                           </button>
                           <button
                             type="button"
@@ -1160,9 +1358,10 @@ export function AdminNodeView({
                             <>
                               <button
                                 type="button"
-                                disabled={busyId === srv.id}
+                                disabled={busyId === srv.id || srvTimeExpired}
                                 onClick={() => handleAdminPower(srv.id, 'restart')}
-                                className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800"
+                                title={srvTimeExpired ? 'Time limit ended — add time first' : 'Restart'}
+                                className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 disabled:opacity-40"
                               >
                                 <RotateCw className="w-3.5 h-3.5" />
                               </button>
@@ -1188,11 +1387,12 @@ export function AdminNodeView({
                           ) : (
                             <button
                               type="button"
-                              disabled={busyId === srv.id}
+                              disabled={busyId === srv.id || srvTimeExpired}
+                              title={srvTimeExpired ? 'Time limit ended — add time before starting' : 'Start / Wake'}
                               onClick={() =>
                                 handleAdminPower(srv.id, srv.status === 'hibernating' ? 'wake' : 'start')
                               }
-                              className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 text-emerald-500"
+                              className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 text-emerald-500 disabled:opacity-35 disabled:text-zinc-500 disabled:cursor-not-allowed"
                             >
                               <Play className="w-3.5 h-3.5" />
                             </button>
@@ -1216,7 +1416,8 @@ export function AdminNodeView({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                  );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -2096,28 +2297,77 @@ export function AdminNodeView({
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {/* Support Ticket Triage */}
+            {(() => {
+              const filteredTickets =
+                ticketFilter === 'all'
+                  ? tickets
+                  : tickets.filter((t) => t.status === ticketFilter);
+              const activeTicket = selectedTicket
+                ? tickets.find((t) => t.id === selectedTicket.id) || selectedTicket
+                : null;
+              return (
             <div className="obsidian-panel rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2 text-sm font-display font-semibold">
-                <LifeBuoy className="w-4 h-4 text-blue-500" />
-                <span>Support Queue ({tickets.length})</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-display font-semibold">
+                  <LifeBuoy className="w-4 h-4 text-blue-500" />
+                  <span>Support Queue ({tickets.length})</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {(['all', 'open', 'answered', 'closed'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setTicketFilter(st)}
+                      className={`px-2 py-1 rounded text-[11px] font-medium capitalize ${
+                        ticketFilter === st
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-zinc-100 dark:bg-zinc-950 text-zinc-500 hover:text-zinc-200'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={fetchNodeSnapshot}
+                    title="Refresh tickets"
+                    className="p-1.5 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-400 hover:text-zinc-200 ml-1"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                  </button>
+                </div>
               </div>
               <div className="max-h-56 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-800/60 text-xs">
-                {tickets.length === 0 ? (
-                  <div className="text-zinc-500 py-4">No support tickets open.</div>
+                {filteredTickets.length === 0 ? (
+                  <div className="text-zinc-500 py-4">
+                    {tickets.length === 0
+                      ? 'No support tickets raised yet.'
+                      : `No ${ticketFilter} tickets.`}
+                  </div>
                 ) : (
-                  tickets.map((t) => (
+                  filteredTickets.map((t) => (
                     <div
                       key={t.id}
                       onClick={() => setSelectedTicket(t)}
-                      className="py-2.5 cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-900/70 px-2 rounded flex items-center justify-between gap-2"
+                      className={`py-2.5 cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-900/70 px-2 rounded flex items-center justify-between gap-2 ${
+                        activeTicket?.id === t.id ? 'bg-blue-600/10' : ''
+                      }`}
                     >
                       <div className="min-w-0">
                         <div className="font-semibold truncate">{t.subject}</div>
                         <div className="text-[11px] text-zinc-500">
-                          {t.username} · {t.category} · {t.priority}
+                          {t.username} · {t.category} · {t.priority} · {new Date(t.updatedAt).toLocaleString()}
                         </div>
                       </div>
-                      <span className="font-mono uppercase text-[10px] text-blue-500 shrink-0">
+                      <span
+                        className={`font-mono uppercase text-[10px] shrink-0 ${
+                          t.status === 'closed'
+                            ? 'text-zinc-500'
+                            : t.status === 'answered'
+                              ? 'text-emerald-500'
+                              : 'text-amber-500'
+                        }`}
+                      >
                         {t.status}
                       </span>
                     </div>
@@ -2125,16 +2375,21 @@ export function AdminNodeView({
                 )}
               </div>
 
-              {selectedTicket && (
+              {activeTicket && (
                 <div className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">{selectedTicket.subject}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{activeTicket.subject}</div>
+                      <div className="text-[11px] text-zinc-500 font-mono">
+                        #{activeTicket.id} · Raised by {activeTicket.username}
+                      </div>
+                    </div>
                     <select
-                      value={selectedTicket.status}
+                      value={activeTicket.status}
                       onChange={(e) =>
                         api
                           .updateTicketStatus(
-                            selectedTicket.id,
+                            activeTicket.id,
                             e.target.value as SupportTicket['status']
                           )
                           .then((res) => {
@@ -2151,7 +2406,7 @@ export function AdminNodeView({
                     </select>
                   </div>
                   <div className="max-h-32 overflow-y-auto space-y-1.5">
-                    {selectedTicket.messages.map((m) => (
+                    {activeTicket.messages.map((m) => (
                       <div key={m.id} className="text-[11px]">
                         <span className="font-semibold">{m.authorName}:</span> {m.message}
                       </div>
@@ -2162,7 +2417,7 @@ export function AdminNodeView({
                       e.preventDefault();
                       if (!ticketReply.trim()) return;
                       api
-                        .replyTicket(selectedTicket.id, ticketReply.trim())
+                        .replyTicket(activeTicket.id, ticketReply.trim())
                         .then((res) => {
                           setSelectedTicket(res.ticket);
                           setTicketReply('');
@@ -2191,6 +2446,8 @@ export function AdminNodeView({
                 </div>
               )}
             </div>
+              );
+            })()}
 
             {/* Email Delivery Logs */}
             <div className="obsidian-panel rounded-xl p-5 space-y-4">
@@ -2206,7 +2463,11 @@ export function AdminNodeView({
                       .adminSendTestEmail()
                       .then((res) => {
                         onSnapshotUpdate(res.snapshot);
-                        onNotify(`Test email logged (${res.emailLog.status})`);
+                        if (res.emailLog.status === 'failed') {
+                          onNotify(res.emailLog.error || 'SMTP test delivery failed', true);
+                        } else {
+                          onNotify(`Test email delivered to ${res.emailLog.to}`);
+                        }
                       })
                       .catch((err) => onNotify((err as Error).message, true))
                   }
@@ -2226,6 +2487,9 @@ export function AdminNodeView({
                           {em.subject} &rarr; {em.to}
                         </div>
                         <div className="text-[11px] text-zinc-500 truncate">{em.previewBody}</div>
+                        {em.error && (
+                          <div className="text-[11px] text-red-500 truncate">{em.error}</div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <span
@@ -2242,7 +2506,11 @@ export function AdminNodeView({
                               .adminRetryEmail(em.id)
                               .then((res) => {
                                 onSnapshotUpdate(res.snapshot);
-                                onNotify('Retried email dispatch');
+                                if (res.emailLog.status === 'failed') {
+                                  onNotify(res.emailLog.error || 'Retry failed', true);
+                                } else {
+                                  onNotify(`Email sent to ${res.emailLog.to}`);
+                                }
                               })
                               .catch((err) => onNotify((err as Error).message, true))
                           }

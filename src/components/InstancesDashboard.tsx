@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Server,
   Plus,
@@ -16,15 +16,18 @@ import {
   Copy,
   Check,
   ShieldAlert,
+  Lock,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import type {
-  AdminNodeSnapshot,
-  AnnouncementItem,
-  NotificationItem,
-  PlatformSettings,
-  ServerWithMetrics,
-  UserPublic,
+import {
+  formatTimeRemaining,
+  isServerTimeExpired,
+  type AdminNodeSnapshot,
+  type AnnouncementItem,
+  type NotificationItem,
+  type PlatformSettings,
+  type ServerWithMetrics,
+  type UserPublic,
 } from '../../shared/types.ts';
 
 interface InstancesDashboardProps {
@@ -66,6 +69,15 @@ export function InstancesDashboard({
   >('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasTimedServers = servers.some((s) => Boolean(s.expiresAt));
+  useEffect(() => {
+    if (!hasTimedServers) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasTimedServers]);
 
   async function handleQuickPower(
     e: React.MouseEvent,
@@ -425,9 +437,10 @@ export function InstancesDashboard({
             const isHibernating = srv.status === 'hibernating';
             const isCrashed = srv.status === 'crashed';
             const isSuspended = srv.status === 'suspended' || srv.suspended;
+            const isTimeExpired = isServerTimeExpired(srv, nowMs);
             const statusColor = isOnline
               ? 'text-emerald-500'
-              : isCrashed || isSuspended
+              : isCrashed || isSuspended || isTimeExpired
                 ? 'text-red-500'
                 : isStarting || isHibernating
                   ? 'text-amber-500'
@@ -465,7 +478,10 @@ export function InstancesDashboard({
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-xs mt-0.5">
-                        <span className={`font-semibold capitalize ${statusColor}`}>
+                        <span className={`font-semibold capitalize inline-flex items-center gap-1.5 ${statusColor}`}>
+                          {(isOnline || isStarting) && (
+                            <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                          )}
                           {isSuspended
                             ? 'Suspended'
                             : isCrashed
@@ -495,7 +511,31 @@ export function InstancesDashboard({
                         <span className="text-zinc-500 font-mono tabular-nums">
                           Created {new Date(srv.createdAt).toLocaleDateString()}
                         </span>
+                        <span aria-hidden="true" className="text-zinc-500">·</span>
+                        <span
+                          className={`font-mono tabular-nums ${
+                            isTimeExpired
+                              ? 'text-red-500 font-semibold'
+                              : srv.expiresAt
+                                ? 'text-amber-500'
+                                : 'text-emerald-500'
+                          }`}
+                        >
+                          {isTimeExpired
+                            ? 'Time Limit Ended'
+                            : srv.expiresAt
+                              ? `Time Left: ${formatTimeRemaining(srv.expiresAt, nowMs)}`
+                              : 'Permanent'}
+                        </span>
                       </div>
+                      {isTimeExpired && (
+                        <div className="text-[11px] text-red-500 flex items-center gap-1 mt-1 font-mono">
+                          <Lock className="w-3 h-3 shrink-0" />
+                          <span>
+                            Time limit reached — server stopped cleanly with zero data loss. Contact admin to add time.
+                          </span>
+                        </div>
+                      )}
                       {srv.scheduledDeletionAt && (
                         <div className="text-[11px] text-red-500 flex items-center gap-1 mt-1 font-mono">
                           <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -512,12 +552,13 @@ export function InstancesDashboard({
                       (isHibernating ? (
                         <button
                           type="button"
-                          disabled={busyId === srv.id}
+                          disabled={busyId === srv.id || isTimeExpired}
+                          title={isTimeExpired ? 'Time limit ended — administrator must add time' : 'Wake'}
                           onClick={(e) => handleQuickPower(e, srv, 'wake')}
-                          className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                         >
-                          <Play className="w-3.5 h-3.5" />
-                          <span>Wake</span>
+                          {isTimeExpired ? <Lock className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                          <span>{isTimeExpired ? 'Start Blocked' : 'Wake'}</span>
                         </button>
                       ) : isOnline || isStarting ? (
                         <button
@@ -532,12 +573,13 @@ export function InstancesDashboard({
                       ) : (
                         <button
                           type="button"
-                          disabled={busyId === srv.id}
+                          disabled={busyId === srv.id || isTimeExpired}
+                          title={isTimeExpired ? 'Time limit ended — administrator must add time' : 'Start'}
                           onClick={(e) => handleQuickPower(e, srv, 'start')}
-                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                         >
-                          <Play className="w-3 h-3 fill-current" />
-                          <span>Start</span>
+                          {isTimeExpired ? <Lock className="w-3 h-3" /> : <Play className="w-3 h-3 fill-current" />}
+                          <span>{isTimeExpired ? 'Start Blocked' : 'Start'}</span>
                         </button>
                       ))}
                     <span className="p-1.5 text-zinc-400" aria-hidden="true">

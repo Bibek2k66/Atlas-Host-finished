@@ -20,6 +20,7 @@ import type {
   UserSessionInfo,
 } from '../shared/types.ts';
 import { hashPassword, isAdminRole, SESSION_TTL_MS } from './security.ts';
+import { hasStoredSmtpPassword, resolveEffectiveSmtpConfig } from './mailer.ts';
 import { isSqlConfigured } from '../src/db/index.ts';
 import {
   loadDatabaseSnapshotFromPostgres,
@@ -74,6 +75,7 @@ export interface TokenRecord {
   userId: string;
   email: string;
   expiresAt: string;
+  attempts?: number;
 }
 
 export interface DatabaseState {
@@ -769,6 +771,22 @@ class Store {
             : null;
         changed = true;
       }
+      if (srv.expiresAt === undefined) {
+        srv.expiresAt = null;
+        changed = true;
+      }
+      if (srv.timeLimitPreset === undefined) {
+        srv.timeLimitPreset = srv.expiresAt ? '1mo' : 'permanent';
+        changed = true;
+      }
+      if (srv.timeLimitLabel === undefined) {
+        srv.timeLimitLabel = srv.expiresAt ? 'Timed' : 'Permanent';
+        changed = true;
+      }
+      if (typeof srv.timeLimitExpiredNotified !== 'boolean') {
+        srv.timeLimitExpiredNotified = false;
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -818,6 +836,18 @@ class Store {
       });
   }
 
+  public persistSyncSafe(): void {
+    try {
+      const snapshot = JSON.stringify(this.state, null, 2);
+      const tmpFile = `${DB_FILE}.sync.tmp`;
+      fs.writeFileSync(tmpFile, snapshot, 'utf8');
+      fs.renameSync(tmpFile, DB_FILE);
+    } catch (err) {
+      console.error('Failed synchronous store persist:', err);
+    }
+    this.persist();
+  }
+
   public exportDatabaseJson(): string {
     return JSON.stringify(this.state, null, 2);
   }
@@ -841,14 +871,28 @@ class Store {
 
   // Settings
   public getSettings(): PlatformSettings {
-    return this.state.settings;
+    const resolved = resolveEffectiveSmtpConfig(this.state.settings.smtp);
+    const hasPass = hasStoredSmtpPassword();
+    return {
+      ...this.state.settings,
+      smtp: {
+        ...this.state.settings.smtp,
+        hasPassword: hasPass,
+        configured: Boolean(resolved.host && (!resolved.username || hasPass)),
+      },
+    };
   }
 
   public updateSettings(patch: Partial<PlatformSettings>): PlatformSettings {
+    const nextSmtp = patch.smtp
+      ? { ...this.state.settings.smtp, ...patch.smtp }
+      : this.state.settings.smtp;
+    delete (nextSmtp as unknown as Record<string, unknown>).password;
+    delete (nextSmtp as unknown as Record<string, unknown>).clearPassword;
     this.state.settings = {
       ...this.state.settings,
       ...patch,
-      smtp: patch.smtp ? { ...this.state.settings.smtp, ...patch.smtp } : this.state.settings.smtp,
+      smtp: nextSmtp,
       pluginPolicy: patch.pluginPolicy
         ? { ...this.state.settings.pluginPolicy, ...patch.pluginPolicy }
         : this.state.settings.pluginPolicy,
@@ -857,7 +901,7 @@ class Store {
       this.state.nodes[0].name = patch.nodeName;
     }
     this.persist();
-    return this.state.settings;
+    return this.getSettings();
   }
 
   public resetPanel(mode: 'servers' | 'everything', keepUserId?: string): void {
@@ -1058,7 +1102,7 @@ class Store {
     if (this.state.sessions.length > 200) {
       this.state.sessions = this.state.sessions.slice(0, 200);
     }
-    this.persist();
+    this.persistSyncSafe();
   }
 
   public findSessionById(sessionId: string): StoredSession | undefined {
@@ -1100,7 +1144,7 @@ class Store {
     const before = this.state.sessions.length;
     this.state.sessions = this.state.sessions.filter((s) => s.id !== sessionId);
     if (this.state.sessions.length !== before) {
-      this.persist();
+      this.persistSyncSafe();
       return true;
     }
     return false;
@@ -1168,34 +1212,41 @@ class Store {
   }
 
   public createResetToken(userId: string, email: string): string {
-    const token = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const otp = String(crypto.randomInt(100000, 1000000));
     this.state.resetTokens = this.state.resetTokens.filter((t) => t.userId !== userId);
     this.state.resetTokens.push({
-      token,
+      token: otp,
       userId,
       email,
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      attempts: 0,
     });
-    this.persist();
-    return token;
+    this.persistSyncSafe();
+    return otp;
   }
 
   public consumeResetToken(email: string, code: string, newPasswordHash: string): StoredUser | null {
     const norm = email.trim().toLowerCase();
     const cleanCode = code.trim().toUpperCase();
     const idx = this.state.resetTokens.findIndex(
-      (t) =>
-        t.email.toLowerCase() === norm &&
-        t.token === cleanCode &&
-        new Date(t.expiresAt).getTime() > Date.now()
+      (t) => t.email.toLowerCase() === norm && new Date(t.expiresAt).getTime() > Date.now()
     );
     if (idx === -1) return null;
     const rec = this.state.resetTokens[idx];
+    if (rec.token !== cleanCode) {
+      rec.attempts = (rec.attempts || 0) + 1;
+      if (rec.attempts >= 5) {
+        this.state.resetTokens.splice(idx, 1);
+      }
+      this.persistSyncSafe();
+      return null;
+    }
     this.state.resetTokens.splice(idx, 1);
     const user = this.updateUser(rec.userId, {
       passwordHash: newPasswordHash,
       mustChangePassword: false,
     });
+    this.persistSyncSafe();
     return user || null;
   }
 

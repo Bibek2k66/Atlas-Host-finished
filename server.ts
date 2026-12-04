@@ -19,8 +19,14 @@ import type {
   ServerRecord,
   ServerSoftware,
   SupportTicket,
+  TimeLimitPreset,
   UserRole,
   WSMessage,
+} from './shared/types.ts';
+import {
+  computeExpiresAtFromPreset,
+  getTimeLimitLabel,
+  isValidTimeLimitPreset,
 } from './shared/types.ts';
 import {
   applyOptimizationPreset,
@@ -102,6 +108,12 @@ import {
   verifySessionToken,
   verifyTotpCode,
 } from './server/security.ts';
+import {
+  clearSmtpPassword,
+  hasStoredSmtpPassword,
+  resolveEffectiveSmtpConfig,
+  saveSmtpPassword,
+} from './server/mailer.ts';
 import {
   assembleAndFinalizeUpload,
   cancelUploadSession,
@@ -471,6 +483,10 @@ async function startApplication(): Promise<void> {
         if (msg.userId === sub.userId || sub.adminMode) {
           ws.send(serialized);
         }
+      } else if (msg.type === 'support:update') {
+        if (msg.userId === sub.userId || isStaffRole(sub.role)) {
+          ws.send(serialized);
+        }
       } else if (msg.type === 'server:deleted' && !msg.serverId) {
         ws.send(serialized);
       } else if (msg.serverId && (sub.serverId === msg.serverId || sub.adminMode)) {
@@ -562,7 +578,17 @@ async function startApplication(): Promise<void> {
       ],
     };
     store.addTicket(ticket);
-    runtime.sendSystemEmail({
+    for (const staffUser of store.getUsers().filter((x) => x.role !== 'user')) {
+      runtime.emitUserNotification({
+        userId: staffUser.id,
+        type: 'ticket_reply',
+        title: `New Contact Ticket: ${ticket.subject}`,
+        message: `${name || 'Visitor'} (${cleanEmail}) raised ticket ${ticket.id}.`,
+      });
+    }
+    runtime.broadcast({ type: 'support:update', userId: 'public', payload: ticket });
+    runtime.broadcast({ type: 'node:update', payload: runtime.getAdminSnapshot() });
+    void runtime.sendSystemEmail({
       to: cleanEmail,
       subject: `Inquiry Received (${ticket.id})`,
       template: 'contact_confirmation',
@@ -658,12 +684,15 @@ async function startApplication(): Promise<void> {
 
     store.addUser(newUser);
     const verificationCode = store.createVerificationToken(newUser.id, newUser.email);
-    runtime.sendSystemEmail({
-      to: newUser.email,
-      subject: `Verify your ${settings.panelName} Account`,
-      template: 'email_verification',
-      previewBody: `Welcome ${newUser.username}! Your verification code is: ${verificationCode}`,
-    });
+    if (settings.requireEmailVerification) {
+      void runtime.sendSystemEmail({
+        to: newUser.email,
+        subject: `Verify your ${settings.panelName} Account`,
+        template: 'email_verification',
+        previewBody: `Welcome ${newUser.username}!\n\nYour email verification code is: ${verificationCode}\n\nPlease enter this code in Account Security to verify your email address.`,
+        loggedPreviewBody: `Email verification code sent to ${newUser.email} (code hidden).`,
+      });
+    }
 
     const sessionId = crypto.randomUUID();
     const { rawToken, tokenHash, expiresAt } = generateSessionToken();
@@ -684,7 +713,6 @@ async function startApplication(): Promise<void> {
       token: rawToken,
       user: store.toPublicUser(newUser),
       verificationCodeSent: settings.requireEmailVerification,
-      verificationPreviewCode: verificationCode,
     });
   });
 
@@ -698,39 +726,128 @@ async function startApplication(): Promise<void> {
     res.json({ ok: true, user: store.toPublicUser(updated) });
   });
 
-  app.post('/api/auth/resend-verification', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/resend-verification', requireAuth, async (req: AuthenticatedRequest, res) => {
     const user = req.authUser!;
+    const settings = store.getSettings();
     const code = store.createVerificationToken(user.id, user.email);
-    runtime.sendSystemEmail({
+    const rec = await runtime.sendSystemEmail({
       to: user.email,
       subject: 'Email Verification Code',
       template: 'email_verification',
-      previewBody: `Verification code for ${user.username}: ${code}`,
+      previewBody: `Dear ${user.username},\n\nYour ${settings.panelName} email verification code is: ${code}\n\nPlease enter this code in Account Security to complete verification.`,
+      loggedPreviewBody: `Verification code sent to ${user.email} (code hidden).`,
     });
-    res.json({ ok: true, verificationPreviewCode: code });
+    if (rec.status === 'failed') {
+      res.status(503).json({
+        error: rec.error || 'Unable to send verification email because SMTP is not configured.',
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      message: `A verification code has been sent to ${user.email}.`,
+    });
   });
 
-  app.post('/api/auth/forgot-password', (req, res) => {
+  app.post('/api/auth/forgot-password', async (req, res) => {
     const ip = getClientIp(req);
     const rl = checkRateLimit(`forgot:${ip}`, 10, 60_000);
     if (!rl.allowed) {
       res.status(429).json({ error: 'Too many password reset requests' });
       return;
     }
-    const { email } = req.body as { email?: string };
-    const user = store.findUserByEmailOrUsername(String(email || ''));
-    if (user) {
-      const code = store.createResetToken(user.id, user.email);
-      runtime.sendSystemEmail({
-        to: user.email,
-        subject: 'Password Reset Code',
-        template: 'password_reset',
-        previewBody: `Use reset code ${code} within 60 minutes to reset your password.`,
+    const settings = store.getSettings();
+    const effectiveSmtp = resolveEffectiveSmtpConfig(settings.smtp);
+    if (!effectiveSmtp.host || (effectiveSmtp.username && !effectiveSmtp.password)) {
+      res.status(503).json({
+        error:
+          'Outbound email delivery (SMTP) is not configured yet. Please ask an administrator to configure SMTP Host, Username, and App Password in Admin Settings -> SMTP & Email.',
       });
-      res.json({ ok: true, message: 'Password reset code sent to email', resetPreviewCode: code });
       return;
     }
-    res.json({ ok: true, message: 'If an account matches that email, a reset code has been dispatched' });
+
+    const rawSender = (
+      effectiveSmtp.senderEmail ||
+      settings.smtp?.senderEmail ||
+      'noreply@atlashost.local'
+    ).trim();
+    const fromAddress = rawSender.toLowerCase().includes('noreply')
+      ? rawSender
+      : rawSender.includes('@')
+        ? rawSender
+        : 'noreply@atlashost.local';
+
+    const { email } = req.body as { email?: string };
+    const cleanInput = String(email || '').trim();
+    if (!cleanInput) {
+      res.status(400).json({ error: 'Please enter your registered email address or username.' });
+      return;
+    }
+
+    const user = store.findUserByEmailOrUsername(cleanInput);
+    if (user) {
+      const otp = store.createResetToken(user.id, user.email);
+      const dateStr = new Date().toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+      });
+      const letterBody = [
+        `From: ${settings.panelName} Account Security Desk <${fromAddress}> (Automated No-Reply Notice)`,
+        `To: ${user.username} <${user.email}>`,
+        `Date: ${dateStr}`,
+        `Subject: Official Password Reset Verification Code (OTP)`,
+        '',
+        `Dear ${user.username},`,
+        '',
+        `We write to you with warm regards from ${settings.panelName}. A request has been respectfully submitted to reset the password associated with your registered account (${user.email}).`,
+        '',
+        `In order to safeguard your account and verify your identity, please find your confidential One-Time Password (OTP) below:`,
+        '',
+        `    One-Time Verification Code (OTP): ${otp}`,
+        '',
+        `For your security, this verification code will remain valid for the next 15 minutes and may only be used once. Kindly enter the 6-digit OTP on the password reset page to establish your new password.`,
+        '',
+        `If you did not initiate this request, please accept our sincere apologies for any inconvenience. You may safely disregard this message and no changes will be made to your account.`,
+        '',
+        `Note: This is an automated system correspondence sent from a no-reply address (${fromAddress}). Replies to this message are not monitored.`,
+        '',
+        `With utmost respect and gratitude,`,
+        `Account Security & Operations Team`,
+        `${settings.panelName}`,
+      ].join('\n');
+
+      const emailRec = await runtime.sendSystemEmail({
+        to: user.email,
+        from: fromAddress,
+        subject: 'Official Password Reset Verification Code (OTP)',
+        template: 'password_reset_otp',
+        previewBody: letterBody,
+        loggedPreviewBody: `Official Password Reset OTP letter dispatched from ${fromAddress} to ${user.email} (OTP redacted for security).`,
+      });
+
+      if (emailRec.status === 'failed') {
+        res.status(502).json({
+          error:
+            emailRec.error ||
+            'Failed to deliver OTP email to your registered address. Please verify SMTP settings.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        message: `An official password reset email containing your 6-digit OTP has been sent from ${fromAddress} to ${user.email}. Please check your inbox and spam folder.`,
+        fromAddress,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      message: `If an account is registered under that address, an official password reset email containing a 6-digit OTP has been dispatched from ${fromAddress}.`,
+      fromAddress,
+    });
   });
 
   app.post('/api/auth/reset-password', (req, res) => {
@@ -744,12 +861,15 @@ async function startApplication(): Promise<void> {
       res.status(400).json({ error: 'Password must be at least 6 characters' });
       return;
     }
-    const user = store.consumeResetToken(String(email || ''), String(code || ''), hashPassword(cleanPass));
+    const targetInput = String(email || '').trim();
+    const matchedUser = store.findUserByEmailOrUsername(targetInput);
+    const lookupEmail = matchedUser ? matchedUser.email : targetInput;
+    const user = store.consumeResetToken(lookupEmail, String(code || ''), hashPassword(cleanPass));
     if (!user) {
-      res.status(400).json({ error: 'Invalid or expired reset code' });
+      res.status(400).json({ error: 'Invalid or expired OTP verification code' });
       return;
     }
-    res.json({ ok: true });
+    res.json({ ok: true, message: 'Your password has been updated securely.' });
   });
 
   app.post('/api/auth/login', (req, res) => {
@@ -1003,7 +1123,15 @@ async function startApplication(): Promise<void> {
     }
 
     const updated = store.updateUser(user.id, patch)!;
-    const token = signSessionToken({ userId: updated.id, sessionId: req.authSessionId, role: updated.role });
+    const existingBearer = extractBearerToken(req);
+    const cookies = parseCookies(req.headers.cookie);
+    const existingCookieToken = cookies[SESSION_COOKIE_NAME] || null;
+    const activeOpaque =
+      (existingBearer && existingBearer.startsWith('atlas_sess_') ? existingBearer : null) ||
+      (existingCookieToken && existingCookieToken.startsWith('atlas_sess_') ? existingCookieToken : null);
+    const token =
+      activeOpaque ||
+      signSessionToken({ userId: updated.id, sessionId: req.authSessionId, role: updated.role });
     res.json({ token, user: store.toPublicUser(updated) });
   });
 
@@ -1143,8 +1271,13 @@ async function startApplication(): Promise<void> {
 
   app.get('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
     const u = req.authUser!;
-    const canManage = hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
-    res.json({ tickets: canManage && req.query.scope === 'all' ? store.getTickets() : store.getTickets(u.id) });
+    const canManage =
+      isAdminRole(u.role) ||
+      hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
+    const list =
+      canManage && req.query.scope === 'all' ? store.getTickets() : store.getTickets(u.id);
+    const sorted = [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    res.json({ tickets: sorted });
   });
 
   app.post('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1186,6 +1319,16 @@ async function startApplication(): Promise<void> {
       ],
     };
     store.addTicket(ticket);
+    for (const staffUser of store.getUsers().filter((x) => x.role !== 'user' && x.id !== u.id)) {
+      runtime.emitUserNotification({
+        userId: staffUser.id,
+        type: 'ticket_reply',
+        title: `New Support Ticket: ${ticket.subject}`,
+        message: `${u.username} opened ticket ${ticket.id} (${ticket.priority} priority).`,
+      });
+    }
+    runtime.broadcast({ type: 'support:update', userId: u.id, payload: ticket });
+    runtime.broadcast({ type: 'node:update', payload: runtime.getAdminSnapshot() });
     res.status(201).json({ ticket });
   });
 
@@ -1196,7 +1339,9 @@ async function startApplication(): Promise<void> {
       res.status(404).json({ error: 'Ticket not found' });
       return;
     }
-    const isSupport = hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
+    const isSupport =
+      isAdminRole(u.role) ||
+      hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
     if (ticket.userId !== u.id && !isSupport) {
       res.status(403).json({ error: 'Forbidden' });
       return;
@@ -1227,7 +1372,18 @@ async function startApplication(): Promise<void> {
         title: `Support Reply: ${ticket.subject}`,
         message: `${u.username} replied to ticket ${ticket.id}.`,
       });
+    } else if (!isSupport) {
+      for (const staffUser of store.getUsers().filter((x) => x.role !== 'user' && x.id !== u.id)) {
+        runtime.emitUserNotification({
+          userId: staffUser.id,
+          type: 'ticket_reply',
+          title: `Ticket Reply: ${ticket.subject}`,
+          message: `${u.username} replied to ticket ${ticket.id}.`,
+        });
+      }
     }
+    runtime.broadcast({ type: 'support:update', userId: ticket.userId, payload: updated });
+    runtime.broadcast({ type: 'node:update', payload: runtime.getAdminSnapshot() });
     res.json({ ticket: updated });
   });
 
@@ -1238,7 +1394,9 @@ async function startApplication(): Promise<void> {
       res.status(404).json({ error: 'Ticket not found' });
       return;
     }
-    const isSupport = hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
+    const isSupport =
+      isAdminRole(u.role) ||
+      hasPermission(u.role, u.customRoleId, store.getRoles(), 'support.manage');
     if (ticket.userId !== u.id && !isSupport) {
       res.status(403).json({ error: 'Forbidden' });
       return;
@@ -1249,6 +1407,8 @@ async function startApplication(): Promise<void> {
       return;
     }
     const updated = store.updateTicket(ticket.id, { status, updatedAt: new Date().toISOString() })!;
+    runtime.broadcast({ type: 'support:update', userId: ticket.userId, payload: updated });
+    runtime.broadcast({ type: 'node:update', payload: runtime.getAdminSnapshot() });
     res.json({ ticket: updated });
   });
 
@@ -1282,6 +1442,7 @@ async function startApplication(): Promise<void> {
     diskLimitMb?: number;
     startupCommand?: string;
     envVars?: Record<string, string>;
+    timeLimitPreset?: TimeLimitPreset;
     actor: string;
   }): ServerRecord {
     const settings = store.getSettings();
@@ -1295,6 +1456,11 @@ async function startApplication(): Promise<void> {
     const ramLimitMb = opts.ramLimitMb || settings.defaultRamMb;
     const cpuCores = opts.cpuCores || settings.defaultCpuCores;
     const diskLimitMb = opts.diskLimitMb || settings.defaultDiskMb;
+    const chosenPreset: TimeLimitPreset = isValidTimeLimitPreset(opts.timeLimitPreset)
+      ? opts.timeLimitPreset
+      : 'permanent';
+    const expiresAt = computeExpiresAtFromPreset(chosenPreset);
+    const timeLimitLabel = getTimeLimitLabel(chosenPreset);
     const id = `srv_${crypto.randomBytes(5).toString('hex')}`;
     const port = store.allocatePort();
     const playit = runtime.createInitialPlayitConfig(port);
@@ -1355,12 +1521,16 @@ async function startApplication(): Promise<void> {
           id: crypto.randomUUID(),
           action: 'Server Created',
           actor: opts.actor,
-          details: `${chosenSoftware} ${chosenVersion} (${chosenEdition})`,
+          details: `${chosenSoftware} ${chosenVersion} (${chosenEdition}) · Time Limit: ${timeLimitLabel}`,
           timestamp: new Date().toISOString(),
         },
       ],
       fileOperations: [],
       playit,
+      expiresAt,
+      timeLimitPreset: chosenPreset,
+      timeLimitLabel,
+      timeLimitExpiredNotified: false,
       createdAt: new Date().toISOString(),
     };
 
@@ -1406,6 +1576,7 @@ async function startApplication(): Promise<void> {
       diskLimitMb,
       startupCommand,
       envVars,
+      timeLimitPreset,
     } = req.body as {
       name?: string;
       ownerEmailOrId?: string;
@@ -1418,6 +1589,7 @@ async function startApplication(): Promise<void> {
       diskLimitMb?: number;
       startupCommand?: string;
       envVars?: Record<string, string>;
+      timeLimitPreset?: TimeLimitPreset;
     };
 
     const cleanName = String(name || '').trim();
@@ -1449,6 +1621,7 @@ async function startApplication(): Promise<void> {
       diskLimitMb,
       startupCommand,
       envVars,
+      timeLimitPreset,
       actor: user.username,
     });
 
@@ -3095,6 +3268,7 @@ async function startApplication(): Promise<void> {
       startupCommand,
       envVars,
       sendEmailDetails,
+      timeLimitPreset,
     } = req.body as {
       name?: string;
       ownerEmailOrId?: string;
@@ -3109,6 +3283,7 @@ async function startApplication(): Promise<void> {
       startupCommand?: string;
       envVars?: Record<string, string>;
       sendEmailDetails?: boolean;
+      timeLimitPreset?: TimeLimitPreset;
     };
 
     const cleanName = String(name || '').trim();
@@ -3174,6 +3349,7 @@ async function startApplication(): Promise<void> {
       diskLimitMb: requestedDisk,
       startupCommand,
       envVars,
+      timeLimitPreset,
       actor: req.authUser!.username,
     });
 
@@ -3182,7 +3358,7 @@ async function startApplication(): Promise<void> {
         userId: owner.id,
         type: 'server_assigned',
         title: `New Server Assigned: ${server.name}`,
-        message: `Admin ${req.authUser!.username} assigned "${server.name}" (${server.software} ${server.version}) to your account.`,
+        message: `Admin ${req.authUser!.username} assigned "${server.name}" (${server.software} ${server.version}) to your account (${server.timeLimitLabel || 'Permanent'}).`,
         serverId: server.id,
       });
     }
@@ -3191,7 +3367,7 @@ async function startApplication(): Promise<void> {
         to: owner.email,
         subject: `Server Provisioned & Assigned: ${server.name}`,
         template: 'server_assigned',
-        previewBody: `Server "${server.name}" (${server.software} ${server.version}) is ready on node ${targetNode.name}, Port ${server.port}, ${server.ramLimitMb} MB RAM.`,
+        previewBody: `Server "${server.name}" (${server.software} ${server.version}) is ready on node ${targetNode.name}, Port ${server.port}, ${server.ramLimitMb} MB RAM, Time Limit: ${server.timeLimitLabel || 'Permanent'}.`,
       });
     }
 
@@ -3200,8 +3376,69 @@ async function startApplication(): Promise<void> {
     runtime.broadcast({ type: 'server:update', serverId: server.id, payload: enriched });
     runtime.broadcast({ type: 'node:update', payload: snapshot });
 
-    audit(req, 'server.create_assign', 'server', server.id, `Created "${server.name}" assigned to ${owner.email}`);
+    audit(req, 'server.create_assign', 'server', server.id, `Created "${server.name}" assigned to ${owner.email} (${server.timeLimitLabel || 'Permanent'})`);
     res.status(201).json({ server: enriched, snapshot });
+  });
+
+  app.post('/api/admin/servers/:id/time-limit', requireAuth, requirePermission('servers.create'), (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id || '');
+    const srv = store.getServerById(id);
+    if (!srv) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const { timeLimitPreset, mode } = req.body as {
+      timeLimitPreset?: TimeLimitPreset;
+      mode?: 'add' | 'set';
+    };
+    if (!isValidTimeLimitPreset(timeLimitPreset)) {
+      res.status(400).json({ error: 'Please select a valid time limit option.' });
+      return;
+    }
+
+    const applyMode: 'add' | 'set' = mode === 'set' ? 'set' : 'add';
+    const label = getTimeLimitLabel(timeLimitPreset);
+    let nextExpiresAt: string | null = null;
+
+    if (timeLimitPreset !== 'permanent') {
+      const existingMs = srv.expiresAt ? new Date(srv.expiresAt).getTime() : NaN;
+      const baseDate =
+        applyMode === 'add' && Number.isFinite(existingMs) && existingMs > Date.now()
+          ? new Date(existingMs)
+          : new Date();
+      nextExpiresAt = computeExpiresAtFromPreset(timeLimitPreset, baseDate);
+    }
+
+    const updated = store.updateServer(id, {
+      expiresAt: nextExpiresAt,
+      timeLimitPreset,
+      timeLimitLabel: label,
+      timeLimitExpiredNotified: false,
+      scheduledDeletionAt: null,
+    })!;
+
+    const detail =
+      timeLimitPreset === 'permanent'
+        ? `Set to Permanent (no time limit)`
+        : `${applyMode === 'add' ? 'Added' : 'Set'} ${label} (expires ${new Date(nextExpiresAt!).toLocaleString()})`;
+
+    runtime.appendLog(id, 'SYSTEM', 'TimeLimit', `Administrator ${req.authUser!.username} updated time limit: ${detail}. All server data preserved.`);
+    runtime.recordServerActivity(id, 'Time Limit Updated', req.authUser!.username, detail);
+    runtime.emitUserNotification({
+      userId: updated.ownerId,
+      type: 'time_limit_extended',
+      title: `Time Limit Updated: ${updated.name}`,
+      message: `Administrator ${req.authUser!.username} updated your server time limit (${detail}).`,
+      serverId: updated.id,
+    });
+
+    const enriched = runtime.enrichServer(updated);
+    const snapshot = runtime.getAdminSnapshot();
+    runtime.broadcast({ type: 'server:update', serverId: id, payload: enriched });
+    runtime.broadcast({ type: 'node:update', payload: snapshot });
+    audit(req, 'server.time_limit', 'server', id, `Updated time limit on "${updated.name}": ${detail}`);
+
+    res.json({ server: enriched, snapshot });
   });
 
   app.post('/api/admin/servers/:id/power', requireAuth, requirePermission('servers.power'), (req: AuthenticatedRequest, res) => {
@@ -3513,21 +3750,22 @@ async function startApplication(): Promise<void> {
     res.json(runtime.getAdminSnapshot());
   });
 
-  app.post('/api/admin/smtp/test', requireAuth, requirePermission('settings.manage'), (req: AuthenticatedRequest, res) => {
+  app.post('/api/admin/smtp/test', requireAuth, requirePermission('settings.manage'), async (req: AuthenticatedRequest, res) => {
     const { to } = req.body as { to?: string };
     const recipient = String(to || req.authUser!.email || '').trim();
-    const rec = runtime.sendSystemEmail({
+    const smtpCfg = store.getSettings().smtp;
+    const rec = await runtime.sendSystemEmail({
       to: recipient,
       subject: 'SMTP Test Delivery',
       template: 'smtp_test',
-      previewBody: `SMTP test message dispatched by ${req.authUser!.username} via ${store.getSettings().smtp.host || 'ATLAS HOST Mailer'}.`,
+      previewBody: `Dear ${req.authUser!.username},\n\nThis is a live SMTP verification message dispatched from ${store.getSettings().panelName} via ${smtpCfg.host || 'configured relay'}.\n\nIf you received this email in your inbox, outbound OTP and notification delivery is working properly.\n\nWith regards,\n${store.getSettings().panelName} Mail System`,
     });
     res.json({ emailLog: rec, snapshot: runtime.getAdminSnapshot() });
   });
 
-  app.post('/api/admin/emails/:id/retry', requireAuth, requirePermission('settings.manage'), (req, res) => {
+  app.post('/api/admin/emails/:id/retry', requireAuth, requirePermission('settings.manage'), async (req, res) => {
     try {
-      const rec = runtime.retryEmailLog(String(req.params.id || ''));
+      const rec = await runtime.retryEmailLog(String(req.params.id || ''));
       res.json({ emailLog: rec, snapshot: runtime.getAdminSnapshot() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -3688,14 +3926,24 @@ async function startApplication(): Promise<void> {
     }
     if (body.smtp && typeof body.smtp === 'object') {
       const s = body.smtp as Record<string, unknown>;
+      if (s.clearPassword === true) {
+        clearSmtpPassword();
+      } else if (typeof s.password === 'string' && s.password.trim().length > 0) {
+        saveSmtpPassword(s.password.trim());
+      }
+      const nextHost = String(s.host || '').trim();
+      const nextPort = Number(s.port) || 587;
+      const nextUsername = String(s.username || '').trim();
+      const hasPass = hasStoredSmtpPassword();
       patch.smtp = {
-        host: String(s.host || '').trim(),
-        port: Number(s.port) || 587,
+        host: nextHost,
+        port: nextPort,
         secure: Boolean(s.secure),
-        username: String(s.username || '').trim(),
+        username: nextUsername,
         senderEmail: String(s.senderEmail || 'noreply@atlashost.local').trim(),
         senderName: String(s.senderName || 'ATLAS HOST').trim(),
-        configured: Boolean(String(s.host || '').trim()),
+        hasPassword: hasPass,
+        configured: Boolean(nextHost && (!nextUsername || hasPass)),
       };
     }
     if (body.pluginPolicy && typeof body.pluginPolicy === 'object') {

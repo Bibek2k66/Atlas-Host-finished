@@ -84,6 +84,12 @@ export function AdminSettingsPage({
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resettingPanel, setResettingPanel] = useState(false);
 
+  // Write-only SMTP password and test recipient state
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [clearSmtpPass, setClearSmtpPass] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState(currentUser.email);
+  const [testingEmail, setTestingEmail] = useState(false);
+
   // CMS FAQs & Docs state
   const [faqs, setFaqs] = useState<FaqItem[]>([]);
   const [docs, setDocs] = useState<DocArticle[]>([]);
@@ -118,7 +124,12 @@ export function AdminSettingsPage({
       });
   }, []);
 
-  async function savePartialSettings(patch: Partial<PlatformSettings>, successMsg: string) {
+  async function savePartialSettings(
+    patch: Omit<Partial<PlatformSettings>, 'smtp'> & {
+      smtp?: Partial<PlatformSettings['smtp']> & { password?: string; clearPassword?: boolean };
+    },
+    successMsg: string
+  ) {
     setSaving(true);
     try {
       const res = await api.updateAdminSettings(patch);
@@ -607,37 +618,78 @@ export function AdminSettingsPage({
           {/* SMTP */}
           {section === 'smtp' && (
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                savePartialSettings({ smtp: form.smtp }, 'Saved SMTP configuration');
+                await savePartialSettings(
+                  {
+                    smtp: {
+                      ...form.smtp,
+                      password: smtpPassword.trim() || undefined,
+                      clearPassword: clearSmtpPass || undefined,
+                    },
+                  },
+                  'Saved SMTP configuration'
+                );
+                setSmtpPassword('');
+                setClearSmtpPass(false);
               }}
-              className="obsidian-panel rounded-xl p-6 space-y-4"
+              className="obsidian-panel rounded-xl p-6 space-y-5"
             >
-              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800/80 pb-4">
-                <h2 className="font-display text-base font-semibold">SMTP &amp; Notification Email</h2>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      api
-                        .adminSendTestEmail()
-                        .then((res) => {
-                          onSnapshotUpdate(res.snapshot);
-                          onNotify(`Test email dispatched (${res.emailLog.status})`);
-                        })
-                        .catch((err) => onNotify((err as Error).message, true))
-                    }
-                    className="px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium"
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800/80 pb-4">
+                <div>
+                  <h2 className="font-display text-base font-semibold">SMTP &amp; Notification Email</h2>
+                  <p className="text-[11px] text-zinc-500 mt-0.5">
+                    Required to deliver password reset OTP letters and account emails directly to users&apos; inboxes.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-mono ${
+                      form.smtp.configured
+                        ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30'
+                        : 'bg-amber-500/15 text-amber-500 border border-amber-500/30'
+                    }`}
                   >
-                    Send Test Email
-                  </button>
+                    {form.smtp.configured ? 'SMTP Configured' : 'SMTP Not Configured'}
+                  </span>
                   <button
                     type="submit"
-                    className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white"
+                    disabled={saving}
+                    className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-semibold text-white"
                   >
-                    Save SMTP
+                    {saving ? 'Saving...' : 'Save SMTP'}
                   </button>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-zinc-500">Quick Presets:</span>
+                {[
+                  { label: 'Gmail (App Password)', host: 'smtp.gmail.com', port: 465, secure: true },
+                  { label: 'Brevo', host: 'smtp-relay.brevo.com', port: 587, secure: false },
+                  { label: 'Resend', host: 'smtp.resend.com', port: 465, secure: true, username: 'resend' },
+                  { label: 'Mailgun', host: 'smtp.mailgun.org', port: 587, secure: false },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        smtp: {
+                          ...form.smtp,
+                          host: preset.host,
+                          port: preset.port,
+                          secure: preset.secure,
+                          username: preset.username ?? form.smtp.username,
+                        },
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 hover:border-blue-500/50 text-zinc-600 dark:text-zinc-300 font-medium"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -647,9 +699,9 @@ export function AdminSettingsPage({
                     type="text"
                     value={form.smtp.host}
                     onChange={(e) =>
-                      setForm({ ...form, smtp: { ...form.smtp, host: e.target.value, configured: true } })
+                      setForm({ ...form, smtp: { ...form.smtp, host: e.target.value } })
                     }
-                    placeholder="smtp.mailgun.org"
+                    placeholder="smtp.gmail.com"
                     className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono"
                   />
                 </div>
@@ -672,17 +724,53 @@ export function AdminSettingsPage({
                     onChange={(e) =>
                       setForm({ ...form, smtp: { ...form.smtp, username: e.target.value } })
                     }
+                    placeholder="your-email@gmail.com"
                     className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block font-medium mb-1">Sender Email</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-medium">SMTP Password / App Password</label>
+                    {form.smtp.hasPassword && !clearSmtpPass && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearSmtpPass(true);
+                          setSmtpPassword('');
+                        }}
+                        className="text-[11px] text-red-500 hover:underline"
+                      >
+                        Clear Saved Password
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={smtpPassword}
+                    onChange={(e) => {
+                      setClearSmtpPass(false);
+                      setSmtpPassword(e.target.value);
+                    }}
+                    placeholder={
+                      clearSmtpPass
+                        ? 'Will clear saved password on Save'
+                        : form.smtp.hasPassword
+                          ? '•••••••••••• (Saved — enter new to replace)'
+                          : 'Enter SMTP password or Gmail 16-char App Password'
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">No-Reply Sender Email</label>
                   <input
                     type="email"
                     value={form.smtp.senderEmail}
                     onChange={(e) =>
                       setForm({ ...form, smtp: { ...form.smtp, senderEmail: e.target.value } })
                     }
+                    placeholder="noreply@yourdomain.com"
                     className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono"
                   />
                 </div>
@@ -697,8 +785,8 @@ export function AdminSettingsPage({
                     className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800"
                   />
                 </div>
-                <label className="flex items-center justify-between p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800/80">
-                  <span>Use TLS / Secure</span>
+                <label className="flex items-center justify-between p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800/80 sm:col-span-2">
+                  <span>Use TLS / SSL (Enable for port 465; disable for STARTTLS on port 587)</span>
                   <input
                     type="checkbox"
                     checked={form.smtp.secure}
@@ -707,6 +795,40 @@ export function AdminSettingsPage({
                     }
                   />
                 </label>
+              </div>
+
+              <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex-1 min-w-[220px]">
+                  <input
+                    type="email"
+                    value={testEmailTo}
+                    onChange={(e) => setTestEmailTo(e.target.value)}
+                    placeholder="Recipient email for test (e.g. you@gmail.com)"
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={testingEmail}
+                  onClick={() => {
+                    setTestingEmail(true);
+                    api
+                      .adminSendTestEmail(testEmailTo.trim() || undefined)
+                      .then((res) => {
+                        onSnapshotUpdate(res.snapshot);
+                        if (res.emailLog.status === 'failed') {
+                          onNotify(res.emailLog.error || 'SMTP test delivery failed', true);
+                        } else {
+                          onNotify(`Test email delivered to ${res.emailLog.to}`);
+                        }
+                      })
+                      .catch((err) => onNotify((err as Error).message, true))
+                      .finally(() => setTestingEmail(false));
+                  }}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white whitespace-nowrap"
+                >
+                  {testingEmail ? 'Sending Test...' : 'Send Test Email'}
+                </button>
               </div>
             </form>
           )}

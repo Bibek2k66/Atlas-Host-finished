@@ -33,6 +33,117 @@ export type JvmPreset = 'aikar' | 'zgc' | 'balanced';
 
 export type AccentColor = 'blue' | 'emerald' | 'cyan' | 'amber' | 'rose';
 
+export type TimeLimitPreset =
+  | '5m'
+  | '30m'
+  | '1d'
+  | '15d'
+  | '1mo'
+  | '2mo'
+  | '3mo'
+  | '4mo'
+  | '5mo'
+  | '6mo'
+  | '7mo'
+  | '8mo'
+  | '9mo'
+  | '10mo'
+  | '11mo'
+  | '12mo'
+  | 'permanent';
+
+export interface TimeLimitOption {
+  id: TimeLimitPreset;
+  label: string;
+  shortTag: string;
+}
+
+export const TIME_LIMIT_OPTIONS: TimeLimitOption[] = [
+  { id: '5m', label: '5 Minutes', shortTag: '5 MIN' },
+  { id: '30m', label: '30 Minutes', shortTag: '30 MIN' },
+  { id: '1d', label: '1 Day', shortTag: '1 DAY' },
+  { id: '15d', label: '15 Days', shortTag: '15 DAYS' },
+  { id: '1mo', label: '1 Month', shortTag: '1 MO' },
+  { id: '2mo', label: '2 Months', shortTag: '2 MOS' },
+  { id: '3mo', label: '3 Months', shortTag: '3 MOS' },
+  { id: '4mo', label: '4 Months', shortTag: '4 MOS' },
+  { id: '5mo', label: '5 Months', shortTag: '5 MOS' },
+  { id: '6mo', label: '6 Months', shortTag: '6 MOS' },
+  { id: '7mo', label: '7 Months', shortTag: '7 MOS' },
+  { id: '8mo', label: '8 Months', shortTag: '8 MOS' },
+  { id: '9mo', label: '9 Months', shortTag: '9 MOS' },
+  { id: '10mo', label: '10 Months', shortTag: '10 MOS' },
+  { id: '11mo', label: '11 Months', shortTag: '11 MOS' },
+  { id: '12mo', label: '12 Months', shortTag: '12 MOS' },
+  { id: 'permanent', label: 'Permanent', shortTag: 'NO LIMIT' },
+];
+
+export function isValidTimeLimitPreset(val: unknown): val is TimeLimitPreset {
+  return typeof val === 'string' && TIME_LIMIT_OPTIONS.some((o) => o.id === val);
+}
+
+export function getTimeLimitLabel(preset: TimeLimitPreset): string {
+  return TIME_LIMIT_OPTIONS.find((o) => o.id === preset)?.label || 'Permanent';
+}
+
+export function computeExpiresAtFromPreset(
+  preset: TimeLimitPreset,
+  baseDate: Date = new Date()
+): string | null {
+  if (preset === 'permanent') return null;
+  if (preset === '5m') return new Date(baseDate.getTime() + 5 * 60_000).toISOString();
+  if (preset === '30m') return new Date(baseDate.getTime() + 30 * 60_000).toISOString();
+  if (preset === '1d') return new Date(baseDate.getTime() + 24 * 60 * 60_000).toISOString();
+  if (preset === '15d') return new Date(baseDate.getTime() + 15 * 24 * 60 * 60_000).toISOString();
+
+  const monthMatch = /^(\d+)mo$/.exec(preset);
+  if (monthMatch) {
+    const months = Number(monthMatch[1]);
+    const target = new Date(baseDate.getTime());
+    const startDay = target.getDate();
+    target.setDate(1);
+    target.setMonth(target.getMonth() + months);
+    const maxDayInMonth = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    target.setDate(Math.min(startDay, maxDayInMonth));
+    return target.toISOString();
+  }
+  return null;
+}
+
+export function isServerTimeExpired(
+  server: { expiresAt?: string | null },
+  nowMs: number = Date.now()
+): boolean {
+  if (!server.expiresAt) return false;
+  const ts = new Date(server.expiresAt).getTime();
+  return Number.isFinite(ts) && nowMs >= ts;
+}
+
+export function formatTimeRemaining(
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  if (!expiresAt) return 'Permanent';
+  const targetMs = new Date(expiresAt).getTime();
+  if (!Number.isFinite(targetMs)) return 'Permanent';
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return 'Expired';
+  const totalSec = Math.ceil(diffMs / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days >= 30) {
+    const months = Math.floor(days / 30);
+    const remDays = days % 30;
+    return remDays > 0 ? `${months}mo ${remDays}d` : `${months}mo`;
+  }
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
 export type PermissionKey =
   | 'servers.view_all'
   | 'servers.create'
@@ -64,6 +175,7 @@ export interface SmtpConfig {
   senderEmail: string;
   senderName: string;
   configured: boolean;
+  hasPassword?: boolean;
 }
 
 export interface PluginPolicy {
@@ -177,6 +289,8 @@ export interface ServerMetrics {
   hibernationThresholdMs: number;
   hibernationElapsedMs: number;
   hibernationDeleteThresholdMs: number;
+  isTimeExpired?: boolean;
+  timeRemainingMs?: number | null;
 }
 
 export interface SoftwareInstallEntry {
@@ -271,6 +385,10 @@ export interface ServerRecord {
   activityHistory: ActivityLogEntry[];
   fileOperations: FileOperationEntry[];
   playit: PlayitTunnelConfig;
+  expiresAt: string | null;
+  timeLimitPreset?: TimeLimitPreset;
+  timeLimitLabel?: string | null;
+  timeLimitExpiredNotified?: boolean;
   createdAt: string;
 }
 
@@ -391,6 +509,8 @@ export interface NotificationItem {
     | 'inactivity_warning'
     | 'suspension_warning'
     | 'deletion_warning'
+    | 'time_limit_expired'
+    | 'time_limit_extended'
     | 'ticket_reply';
   title: string;
   message: string;
@@ -415,6 +535,7 @@ export interface AnnouncementItem {
 
 export interface EmailLogEntry {
   id: string;
+  from?: string;
   to: string;
   subject: string;
   template: string;
@@ -540,6 +661,7 @@ export interface WSMessage {
     | 'settings:update'
     | 'notification:new'
     | 'announcement:update'
+    | 'support:update'
     | 'error';
   serverId?: string;
   userId?: string;

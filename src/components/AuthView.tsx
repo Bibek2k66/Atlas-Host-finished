@@ -224,7 +224,9 @@ export function AuthView({
 
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [previewInfo, setPreviewInfo] = useState<string | null>(null);
+  const [fromAddress, setFromAddress] = useState<string>('noreply@atlashost.local');
 
   const shouldReduceMotion = useReducedMotion();
   const [showPassword, setShowPassword] = useState(false);
@@ -253,30 +255,31 @@ export function AuthView({
       const filter = audioCtx.createBiquadFilter();
       filter.type = 'lowpass';
       filter.frequency.setValueAtTime(750, now);
-      filter.frequency.exponentialRampToValueAtTime(2800, now + 1.8);
-      filter.frequency.exponentialRampToValueAtTime(950, now + 4.9);
+      filter.frequency.exponentialRampToValueAtTime(3000, now + 2.0);
+      filter.frequency.exponentialRampToValueAtTime(950, now + 5.05);
       filter.Q.setValueAtTime(0.9, now);
 
       masterGain.gain.setValueAtTime(0.0001, now);
       masterGain.gain.exponentialRampToValueAtTime(0.28, now + 0.7);
-      masterGain.gain.exponentialRampToValueAtTime(0.2, now + 2.6);
-      masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 4.95);
+      masterGain.gain.exponentialRampToValueAtTime(0.21, now + 2.8);
+      masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 5.12);
 
       filter.connect(masterGain);
       masterGain.connect(audioCtx.destination);
 
-      // Warm ascending Cmaj9 ambient chime matching the 5s panel fade-in
+      // Warm ascending Cmaj9 -> G5 ambient chime matching the 5s panel fade-in
       const notes: Array<{ freq: number; delay: number; gain: number; pan: number }> = [
         { freq: 261.63, delay: 0.0, gain: 0.36, pan: -0.25 }, // C4
         { freq: 392.0, delay: 0.32, gain: 0.3, pan: 0.2 }, // G4
         { freq: 493.88, delay: 0.68, gain: 0.26, pan: -0.15 }, // B4
         { freq: 587.33, delay: 1.08, gain: 0.24, pan: 0.25 }, // D5
-        { freq: 659.25, delay: 1.5, gain: 0.22, pan: 0.0 }, // E5
+        { freq: 659.25, delay: 1.5, gain: 0.22, pan: -0.08 }, // E5
+        { freq: 783.99, delay: 1.96, gain: 0.25, pan: 0.14 }, // G5 (final resolving note)
       ];
 
       for (const note of notes) {
         const startAt = now + note.delay;
-        const stopAt = now + 5.0;
+        const stopAt = now + 5.15;
 
         const oscMain = audioCtx.createOscillator();
         oscMain.type = 'sine';
@@ -294,7 +297,7 @@ export function AuthView({
         const warmGain = audioCtx.createGain();
         warmGain.gain.setValueAtTime(0.0001, startAt);
         warmGain.gain.exponentialRampToValueAtTime(note.gain * 0.18, startAt + 0.28);
-        warmGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 3.4);
+        warmGain.gain.exponentialRampToValueAtTime(0.0001, Math.min(stopAt, startAt + 3.4));
 
         if (typeof audioCtx.createStereoPanner === 'function') {
           const panner = audioCtx.createStereoPanner();
@@ -319,7 +322,7 @@ export function AuthView({
         if (audioCtx.state !== 'closed') {
           audioCtx.close().catch(() => {});
         }
-      }, 5300);
+      }, 5450);
     };
 
     const removeUnlockListeners = () => {
@@ -402,6 +405,22 @@ export function AuthView({
     }
   }
 
+  async function dispatchOtpEmail() {
+    setError(null);
+    setPreviewInfo(null);
+    setLoading(true);
+    try {
+      const res = await api.forgotPassword(email);
+      if (res.fromAddress) setFromAddress(res.fromAddress);
+      setPreviewInfo(res.message);
+      setMode('reset');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -427,17 +446,20 @@ export function AuthView({
         }
       } else if (mode === 'forgot') {
         const res = await api.forgotPassword(email);
-        setPreviewInfo(
-          res.resetPreviewCode
-            ? `Reset code dispatched (Preview code: ${res.resetPreviewCode})`
-            : res.message
-        );
+        if (res.fromAddress) setFromAddress(res.fromAddress);
+        setPreviewInfo(res.message);
         setMode('reset');
       } else if (mode === 'reset') {
+        if (newPassword !== confirmNewPassword) {
+          setError('New password and confirmation do not match.');
+          setLoading(false);
+          return;
+        }
         await api.resetPassword({ email, code: resetCode, newPassword });
-        setPreviewInfo('Password reset complete. Sign in with your new credentials.');
+        setPreviewInfo('Your password has been updated securely. Please sign in with your new credentials.');
         setResetCode('');
         setNewPassword('');
+        setConfirmNewPassword('');
         setMode('login');
       }
     } catch (err) {
@@ -714,16 +736,30 @@ export function AuthView({
               )}
 
               {mode === 'forgot' && (
-                <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
-                  <KeyRound className="w-4 h-4 text-blue-500 shrink-0" />
-                  <span>Enter your registered email to request a password reset code.</span>
+                <div className="flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-300 px-3.5 py-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                  <KeyRound className="w-4 h-4 text-blue-500 shrink-0 mt-0.5" />
+                  <span>
+                    Enter your registered email address. An official no-reply correspondence with a 6-digit OTP will be dispatched to your inbox.
+                  </span>
                 </div>
               )}
 
               {mode === 'reset' && (
-                <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
-                  <MailCheck className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span>Enter the code dispatched to {email} and set a new password.</span>
+                <div className="flex items-start justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-300 px-3.5 py-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+                  <div className="flex items-start gap-2">
+                    <MailCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                    <span>
+                      Enter the 6-digit OTP sent to <span className="font-mono">{email}</span> from <span className="font-mono text-emerald-500">{fromAddress}</span>. Check your inbox and spam folder.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loading || !email.trim()}
+                    onClick={() => void dispatchOtpEmail()}
+                    className="text-[11px] font-semibold text-blue-500 hover:text-blue-400 whitespace-nowrap shrink-0"
+                  >
+                    Resend OTP
+                  </button>
                 </div>
               )}
 
@@ -922,16 +958,18 @@ export function AuthView({
                     <>
                       <div className="group">
                         <label htmlFor="auth-reset-code" className="block text-xs font-medium mb-1.5">
-                          Reset Code
+                          6-Digit OTP Verification Code
                         </label>
                         <input
                           id="auth-reset-code"
                           type="text"
+                          inputMode="numeric"
                           required
+                          maxLength={6}
                           value={resetCode}
-                          onChange={(e) => setResetCode(e.target.value)}
-                          placeholder="8-character code"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono text-sm transition-all focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                          onChange={(e) => setResetCode(e.target.value.replace(/\s+/g, ''))}
+                          placeholder="Enter 6-digit OTP"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 font-mono text-sm tracking-widest transition-all focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                         />
                       </div>
                       <div className="group">
@@ -946,6 +984,21 @@ export function AuthView({
                           value={newPassword}
                           onChange={(e) => setNewPassword(e.target.value)}
                           placeholder="Minimum 6 characters"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-sm transition-all focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                        />
+                      </div>
+                      <div className="group">
+                        <label htmlFor="auth-confirm-password" className="block text-xs font-medium mb-1.5">
+                          Confirm New Password
+                        </label>
+                        <input
+                          id="auth-confirm-password"
+                          type="password"
+                          required
+                          minLength={6}
+                          value={confirmNewPassword}
+                          onChange={(e) => setConfirmNewPassword(e.target.value)}
+                          placeholder="Re-enter new password"
                           className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-sm transition-all focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                         />
                       </div>
@@ -970,9 +1023,9 @@ export function AuthView({
                         : mode === 'register'
                           ? 'Create Account'
                           : mode === 'forgot'
-                            ? 'Send Reset Code'
+                            ? 'Send Official OTP Email'
                             : mode === 'reset'
-                              ? 'Reset Password'
+                              ? 'Verify OTP & Reset Password'
                               : needsTotp
                                 ? 'Verify 2FA & Sign In'
                                 : 'Sign In to Panel'}

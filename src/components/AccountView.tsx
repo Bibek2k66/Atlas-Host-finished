@@ -27,7 +27,6 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
   const [saving, setSaving] = useState(false);
 
   const [verifyCode, setVerifyCode] = useState('');
-  const [previewVerifyCode, setPreviewVerifyCode] = useState<string | null>(null);
 
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const [totpEnableCode, setTotpEnableCode] = useState('');
@@ -37,6 +36,17 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
   const [apiTokens, setApiTokens] = useState<ApiTokenRecord[]>([]);
   const [newTokenName, setNewTokenName] = useState('');
   const [createdRawToken, setCreatedRawToken] = useState<string | null>(null);
+
+  const [showOtpReset, setShowOtpReset] = useState(false);
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpSentInfo, setOtpSentInfo] = useState<{
+    message: string;
+    fromAddress?: string;
+  } | null>(null);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpNewPassword, setOtpNewPassword] = useState('');
+  const [otpConfirmPassword, setOtpConfirmPassword] = useState('');
+  const [otpResetting, setOtpResetting] = useState(false);
 
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
@@ -80,6 +90,45 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
     }
   }
 
+  async function handleRequestPasswordOtp() {
+    setOtpSending(true);
+    try {
+      const res = await api.forgotPassword(user.email);
+      setOtpSentInfo(res);
+      onNotify(`OTP sent from ${res.fromAddress || 'noreply@atlashost.local'} to ${user.email}`);
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setOtpSending(false);
+    }
+  }
+
+  async function handleOtpPasswordReset(e: React.FormEvent) {
+    e.preventDefault();
+    if (otpNewPassword !== otpConfirmPassword) {
+      onNotify('New password and confirmation do not match', true);
+      return;
+    }
+    setOtpResetting(true);
+    try {
+      await api.resetPassword({
+        email: user.email,
+        code: otpCode.trim(),
+        newPassword: otpNewPassword,
+      });
+      setOtpCode('');
+      setOtpNewPassword('');
+      setOtpConfirmPassword('');
+      setOtpSentInfo(null);
+      setShowOtpReset(false);
+      onNotify('Password updated via official OTP verification');
+    } catch (err) {
+      onNotify((err as Error).message, true);
+    } finally {
+      setOtpResetting(false);
+    }
+  }
+
   function handleAvatarUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -107,8 +156,7 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
   async function handleResendVerify() {
     try {
       const res = await api.resendVerification();
-      setPreviewVerifyCode(res.verificationPreviewCode || null);
-      onNotify('Verification code dispatched to your email');
+      onNotify(res.message || `Verification code dispatched to ${user.email}`);
     } catch (err) {
       onNotify((err as Error).message, true);
     }
@@ -120,7 +168,6 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
       const res = await api.verifyEmail(user.email, verifyCode.trim());
       onUserUpdated(null, res.user);
       setVerifyCode('');
-      setPreviewVerifyCode(null);
       onNotify('Email verified');
     } catch (err) {
       onNotify((err as Error).message, true);
@@ -269,11 +316,6 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
 
         {!user.emailVerified && (
           <form onSubmit={handleVerifyEmail} className="flex flex-wrap items-center gap-2.5">
-            {previewVerifyCode && (
-              <span className="text-xs font-mono text-amber-500">
-                Code: {previewVerifyCode}
-              </span>
-            )}
             <input
               type="text"
               required
@@ -293,69 +335,162 @@ export function AccountView({ user, onUserUpdated, onNotify }: AccountViewProps)
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Update Credentials */}
-        <form onSubmit={handleSaveCredentials} className="obsidian-panel rounded-xl p-6 space-y-4">
-          <div className="flex items-center gap-2 text-sm font-display font-semibold">
-            <KeyRound className="w-4 h-4 text-teal-500" />
-            <span>Profile &amp; Password</span>
-          </div>
+        {/* Update Credentials & Forgot Password OTP */}
+        <div className="obsidian-panel rounded-xl p-6 space-y-4">
+          <form onSubmit={handleSaveCredentials} className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-display font-semibold">
+                <KeyRound className="w-4 h-4 text-teal-500" />
+                <span>Profile &amp; Password</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOtpReset((v) => !v)}
+                className="text-xs text-blue-500 hover:text-blue-400 underline underline-offset-2"
+              >
+                {showOtpReset ? 'Use Current Password' : 'Forgot password? Reset via Email OTP'}
+              </button>
+            </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1">Current Password</label>
-            <input
-              type="password"
-              required
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="Enter current password"
-              className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
-            />
-          </div>
+            {!showOtpReset && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Current Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Enter current password"
+                    className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                  />
+                </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1">Username</label>
-            <input
-              type="text"
-              required
-              minLength={3}
-              maxLength={24}
-              value={newUsername}
-              onChange={(e) => setNewUsername(e.target.value)}
-              className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
-            />
-          </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Username</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={24}
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                  />
+                </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1">Email Address</label>
-            <input
-              type="email"
-              required
-              value={newEmail}
-              onChange={(e) => setNewEmail(e.target.value)}
-              className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
-            />
-          </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                  />
+                </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1">New Password (optional)</label>
-            <input
-              type="password"
-              minLength={5}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Minimum 5 characters"
-              className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
-            />
-          </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">New Password (optional)</label>
+                  <input
+                    type="password"
+                    minLength={5}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Minimum 5 characters"
+                    className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                  />
+                </div>
 
-          <button
-            type="submit"
-            disabled={saving}
-            className="px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap"
-          >
-            {saving ? 'Saving...' : 'Save Account Changes'}
-          </button>
-        </form>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap"
+                >
+                  {saving ? 'Saving...' : 'Save Account Changes'}
+                </button>
+              </>
+            )}
+          </form>
+
+          {showOtpReset && (
+            <form onSubmit={handleOtpPasswordReset} className="space-y-3 pt-1">
+              <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 space-y-2 text-xs">
+                <div className="text-zinc-600 dark:text-zinc-300">
+                  Request a confidential 6-digit OTP sent from a no-reply address to{' '}
+                  <span className="font-mono text-teal-500">{user.email}</span>.
+                </div>
+                <button
+                  type="button"
+                  disabled={otpSending}
+                  onClick={() => void handleRequestPasswordOtp()}
+                  className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white"
+                >
+                  {otpSending ? 'Sending OTP...' : 'Send Official No-Reply OTP'}
+                </button>
+              </div>
+
+              {otpSentInfo && (
+                <div className="p-3 rounded-lg bg-blue-500/10 border border-blue-500/30 text-xs space-y-1">
+                  <div className="text-blue-700 dark:text-blue-200 font-medium">
+                    {otpSentInfo.message}
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    Check your inbox (and spam folder) at <span className="font-mono">{user.email}</span> for the 6-digit OTP.
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium mb-1">6-Digit OTP</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  required
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\s+/g, ''))}
+                  placeholder="Enter 6-digit OTP"
+                  className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 font-mono text-xs tracking-widest"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={otpNewPassword}
+                  onChange={(e) => setOtpNewPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1">Confirm New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={otpConfirmPassword}
+                  onChange={(e) => setOtpConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0A0D12] border border-zinc-200 dark:border-zinc-800 text-xs"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={otpResetting}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap"
+              >
+                {otpResetting ? 'Updating Password...' : 'Verify OTP & Reset Password'}
+              </button>
+            </form>
+          )}
+        </div>
 
         {/* Two-Factor Authentication */}
         <div className="obsidian-panel rounded-xl p-6 space-y-4">
