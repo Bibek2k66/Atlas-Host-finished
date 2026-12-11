@@ -20,6 +20,7 @@ export function PropertiesView({ server, onServerUpdate, onNotify }: PropertiesV
     Object.entries(server.envVars || {}).map(([key, value]) => ({ key, value }))
   );
   const [savingStartup, setSavingStartup] = useState(false);
+  const [savingIcon, setSavingIcon] = useState(false);
 
   useEffect(() => {
     setLoading(true);
@@ -85,6 +86,88 @@ export function PropertiesView({ server, onServerUpdate, onNotify }: PropertiesV
 
   return (
     <div className="space-y-6">
+      <section className="obsidian-panel rounded-xl p-5 space-y-4">
+        <div>
+          <h2 className="font-display text-base font-semibold">Server Icon</h2>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+            Upload a custom icon for this server. PNG, JPG, WEBP or GIF · Maximum 512 KB.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="w-20 h-20 rounded-xl overflow-hidden border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center">
+            {server.iconDataUrl ? (
+              <img src={server.iconDataUrl} alt="Server icon" className="w-full h-full object-cover" />
+            ) : (
+              <span className="text-3xl">⛏️</span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white cursor-pointer">
+              {savingIcon ? 'Uploading...' : 'Upload / Change Icon'}
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                disabled={savingIcon}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+                    onNotify('Choose a PNG, JPG, WEBP or GIF image.', true);
+                    return;
+                  }
+                  if (file.size > 512 * 1024) {
+                    onNotify('Image must be 512 KB or smaller.', true);
+                    return;
+                  }
+                  setSavingIcon(true);
+                  try {
+                    const reader = new FileReader();
+                    const dataUrl = await new Promise<string>((resolve, reject) => {
+                      reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Could not read image'));
+                      reader.onerror = () => reject(new Error('Could not read image'));
+                      reader.readAsDataURL(file);
+                    });
+                    const result = await api.updateServerIcon(server.id, dataUrl);
+                    onServerUpdate(result.server);
+                    onNotify('Server icon updated successfully.');
+                  } catch (err) {
+                    onNotify((err as Error).message, true);
+                  } finally {
+                    setSavingIcon(false);
+                  }
+                }}
+              />
+            </label>
+
+            {server.iconDataUrl && (
+              <button
+                type="button"
+                disabled={savingIcon}
+                onClick={async () => {
+                  setSavingIcon(true);
+                  try {
+                    const result = await api.updateServerIcon(server.id, null);
+                    onServerUpdate(result.server);
+                    onNotify('Custom server icon removed.');
+                  } catch (err) {
+                    onNotify((err as Error).message, true);
+                  } finally {
+                    setSavingIcon(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+              >
+                Remove Icon
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
       <form onSubmit={handleSave} className="space-y-5">
         <div className="obsidian-panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">

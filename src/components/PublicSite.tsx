@@ -116,6 +116,14 @@ export function PublicSite({ settings, onOpenAuth, onToggleTheme }: PublicSitePr
               {settings.panelName}
             </span>
           </button>
+          <a
+            href="https://discord.gg/GQgVn3AyCe"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white whitespace-nowrap transition-colors shrink-0"
+          >
+            Discord ↗
+          </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {(

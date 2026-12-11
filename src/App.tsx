@@ -1375,10 +1375,24 @@ export default function App() {
             </div>
           </div>
         )}
-        <a href="https://www.youtube.com/@BivexOfficial" target="_blank" rel="noopener noreferrer"
-          className="fixed bottom-3 right-4 z-50 rounded-full border border-red-500/30 bg-zinc-950/95 px-3 py-1.5 text-[11px] font-semibold tracking-wide text-white shadow-lg hover:bg-red-600 transition-colors">
-          YT: @BivexOfficial
-        </a>
+        <div className="fixed bottom-3 right-4 z-50 flex items-center gap-2">
+          <a
+            href="https://www.youtube.com/@BivexOfficial"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rounded-full border border-red-500/30 bg-zinc-950/95 px-3 py-1.5 text-[11px] font-semibold tracking-wide text-white shadow-lg hover:bg-red-600 transition-colors"
+          >
+            YT: @BivexOfficial
+          </a>
+          <a
+            href="https://discord.gg/GQgVn3AyCe"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rounded-full border border-indigo-500/30 bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold tracking-wide text-white shadow-lg hover:bg-indigo-500 transition-colors"
+          >
+            Join Discord to Claim Your Free Server ↗
+          </a>
+        </div>
       </div>
     </div>
   );

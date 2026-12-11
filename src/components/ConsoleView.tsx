@@ -145,17 +145,6 @@ export function ConsoleView({
     setCommand('');
   }
 
-  const remainingHibernateSeconds = Math.max(
-    0,
-    Math.floor((server.metrics.hibernationThresholdMs - server.metrics.idleElapsedMs) / 1000)
-  );
-  const remainingDeleteSeconds = Math.max(
-    0,
-    Math.floor(
-      (server.metrics.hibernationDeleteThresholdMs - server.metrics.hibernationElapsedMs) / 1000
-    )
-  );
-
   const statusTextColor =
     server.status === 'online'
       ? 'text-emerald-500'
@@ -601,11 +590,11 @@ export function ConsoleView({
             </div>
             <div className="text-[11px] font-mono text-zinc-500">
               {server.status === 'hibernating'
-                ? `Auto-deletes in ${formatDuration(remainingDeleteSeconds)}`
+                ? 'Hibernating'
                 : server.status === 'online'
                   ? server.onlinePlayers > 0
                     ? `${server.onlinePlayers}/${server.maxPlayers} online`
-                    : `Hibernate in ${formatDuration(remainingHibernateSeconds)}`
+                    : 'Online'
                   : server.autoRestartEnabled
                     ? 'CrashGuard Armed'
                     : 'CrashGuard Off'}

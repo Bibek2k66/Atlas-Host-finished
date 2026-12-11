@@ -2452,6 +2452,33 @@ async function startApplication(): Promise<void> {
     }
   });
 
+  app.put('/api/servers/:id/icon', requireAuth, (req: AuthenticatedRequest, res) => {
+    const server = getAuthorizedServer(req, res);
+    if (!server) return;
+
+    const iconDataUrl = req.body?.iconDataUrl;
+    if (iconDataUrl !== null && iconDataUrl !== '') {
+      if (typeof iconDataUrl !== 'string' ||
+          !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(iconDataUrl) ||
+          iconDataUrl.length > 700000 ||
+          Buffer.from(iconDataUrl.split(',')[1], 'base64').length > 512 * 1024) {
+        res.status(400).json({ error: 'Invalid image. Use PNG, JPG, WEBP or GIF up to 512 KB.' });
+        return;
+      }
+    }
+
+    const updated = store.updateServer(server.id, {
+      iconDataUrl: iconDataUrl || null,
+    })!;
+    runtime.recordServerActivity(
+      server.id,
+      'Server Icon Updated',
+      req.authUser!.username,
+      iconDataUrl ? 'Uploaded a custom server icon' : 'Removed custom server icon'
+    );
+    res.json({ server: runtime.enrichServer(updated) });
+  });
+
   app.get('/api/servers/:id/plugins', requireAuth, (req: AuthenticatedRequest, res) => {
     const server = getAuthorizedServer(req, res);
     if (!server) return;

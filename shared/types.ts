@@ -351,6 +351,7 @@ export interface ServerRecord {
   ownerUsername: string;
   nodeId: string;
   name: string;
+  iconDataUrl?: string | null;
   edition: MinecraftEdition;
   software: ServerSoftware;
   version: string;

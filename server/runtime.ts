@@ -59,6 +59,8 @@ interface RuntimeSession {
   mode: 'native-java' | 'native-bedrock';
   childProcess?: ChildProcessWithoutNullStreams;
   playitProcess?: ChildProcessWithoutNullStreams;
+  geyserProcess?: ChildProcessWithoutNullStreams;
+  geyserStarting?: boolean;
   bootTimer?: NodeJS.Timeout;
   tickTimer?: NodeJS.Timeout;
   crashRecoveryTimer?: NodeJS.Timeout;
@@ -127,6 +129,16 @@ class RuntimeManager {
           startedAt: null,
           lastOfflineAt: new Date().toISOString(),
         });
+
+        if (srv.autoRestartEnabled && !srv.suspended && !isServerTimeExpired(srv)) {
+          setTimeout(() => {
+            try {
+              this.startServer(srv.id, 'recovery', undefined, 'system');
+            } catch (err) {
+              console.error(`[AtlasHost] Startup recovery failed for ${srv.id}:`, err);
+            }
+          }, 5000);
+        }
       }
       if (srv.status === 'hibernating' && !srv.suspended && store.getSettings().wakeOnJoinEnabled) {
         this.startWakeListener(srv);
@@ -1213,6 +1225,168 @@ class RuntimeManager {
     }
   }
 
+
+  private async startGeyserBridge(
+    server: ServerRecord,
+    session: RuntimeSession
+  ): Promise<void> {
+    if (session.mode !== 'native-java' || session.geyserProcess || session.geyserStarting) return;
+    session.geyserStarting = true;
+
+    try {
+      const fs = await import('node:fs/promises');
+      const geyserDir = path.join(getServerRoot(server.id), '.atlashost-geyser');
+      const jarPath = path.join(geyserDir, 'Geyser-Standalone.jar');
+      const configPath = path.join(geyserDir, 'config.yml');
+
+      await fs.mkdir(geyserDir, { recursive: true });
+
+      if (this.sessions.get(server.id) !== session) return;
+
+      try {
+        await fs.access(jarPath);
+      } catch {
+        this.appendLog(server.id, 'SYSTEM', 'Geyser', 'Downloading official Geyser Standalone...');
+        const response = await fetch(
+          'https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/standalone',
+          { signal: AbortSignal.timeout(120000) }
+        );
+        if (!response.ok) throw new Error(`Geyser download failed: HTTP ${response.status}`);
+        await fs.writeFile(jarPath, Buffer.from(await response.arrayBuffer()));
+      }
+
+      if (this.sessions.get(server.id) !== session) return;
+
+      // First launch creates Geyser's default config.
+      try {
+        await fs.access(configPath);
+      } catch {
+        this.appendLog(server.id, 'SYSTEM', 'Geyser', 'Generating initial Geyser configuration...');
+        const bootstrap = spawn('java', ['-jar', jarPath], {
+          cwd: geyserDir,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+
+        let configReady = false;
+        for (let i = 0; i < 150; i++) {
+          if (this.sessions.get(server.id) !== session) break;
+          try {
+            await fs.access(configPath);
+            configReady = true;
+            break;
+          } catch {
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        }
+
+        try { bootstrap.kill('SIGTERM'); } catch {}
+        await new Promise(resolve => setTimeout(resolve, 700));
+
+        if (!configReady) {
+          throw new Error('Geyser did not generate config.yml. Check Java 21+ and Geyser startup logs.');
+        }
+      }
+
+      if (this.sessions.get(server.id) !== session) return;
+
+      // Keep Geyser on a separate port: current Geyser uses TCP and UDP.
+      const bedrockPort = server.port <= 55535
+        ? server.port + 10000
+        : 19132 + ((Number.parseInt(server.id.replace(/\D/g, ''), 10) || 0) % 30000);
+
+      let config = await fs.readFile(configPath, 'utf8');
+
+      const updateSection = (
+        source: string,
+        section: string,
+        updates: Record<string, string | number>
+      ): string => {
+        const lines = source.split(/\r?\n/);
+        const start = lines.findIndex(line =>
+          new RegExp(`^${section}:\\s*(?:#.*)?$`).test(line)
+        );
+        if (start < 0) throw new Error(`Geyser config is missing the ${section}: section.`);
+
+        let end = start + 1;
+        while (end < lines.length) {
+          const line = lines[end];
+          if (line.trim() === '' || /^\s/.test(line) || /^\s*#/.test(line)) {
+            end++;
+          } else {
+            break;
+          }
+        }
+
+        for (const [key, value] of Object.entries(updates)) {
+          const keyPattern = new RegExp(`^(\\s*)${key}\\s*:`);
+          const index = lines.findIndex((line, i) =>
+            i > start && i < end && keyPattern.test(line)
+          );
+
+          if (index >= 0) {
+            const indent = lines[index].match(/^(\s*)/)?.[1] || '  ';
+            lines[index] = `${indent}${key}: ${value}`;
+          } else {
+            lines.splice(end, 0, `  ${key}: ${value}`);
+            end++;
+          }
+        }
+
+        return lines.join('\n');
+      };
+
+      config = updateSection(config, 'bedrock', { port: bedrockPort });
+      config = updateSection(config, 'java', {
+        address: '127.0.0.1',
+        port: server.port,
+      });
+      await fs.writeFile(configPath, config, 'utf8');
+
+      if (this.sessions.get(server.id) !== session) return;
+
+      const geyser = spawn('java', ['-jar', jarPath], {
+        cwd: geyserDir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+
+      session.geyserProcess = geyser;
+      this.appendLog(
+        server.id,
+        'SYSTEM',
+        'Geyser',
+        `Starting Bedrock bridge on TCP/UDP :${bedrockPort} -> Java :${server.port}`
+      );
+
+      geyser.stdout.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString().split(/\r?\n/).filter(Boolean)) {
+          this.appendLog(server.id, 'INFO', 'Geyser', line);
+        }
+      });
+
+      geyser.stderr.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString().split(/\r?\n/).filter(Boolean)) {
+          this.appendLog(server.id, 'WARN', 'Geyser', line);
+        }
+      });
+
+      geyser.on('error', (error) => {
+        this.appendLog(server.id, 'ERROR', 'Geyser', `Process error: ${error.message}`);
+      });
+
+      geyser.on('exit', (code) => {
+        if (session.geyserProcess === geyser) session.geyserProcess = undefined;
+        this.appendLog(server.id, code === 0 ? 'INFO' : 'WARN', 'Geyser', `Stopped (exit ${code}).`);
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.appendLog(server.id, 'ERROR', 'Geyser', `Could not start Bedrock bridge: ${message}`);
+    } finally {
+      session.geyserStarting = false;
+    }
+  }
+
   private spawnRealMinecraftProcess(
     server: ServerRecord,
     spec: PreparedLaunchSpec,
@@ -1264,6 +1438,9 @@ class RuntimeManager {
 
       const isJavaDone = line.includes('Done (') && line.includes(')! For help');
       const isBedrockDone = line.includes('Server started.');
+      if (isJavaDone && session.mode === 'native-java') {
+        void this.startGeyserBridge(server, session);
+      }
       if (isJavaDone || isBedrockDone) {
         const current = store.getServerById(server.id);
         if (current && current.status !== 'online') {
@@ -1981,6 +2158,9 @@ class RuntimeManager {
     if (existing.tickTimer) clearInterval(existing.tickTimer);
     if (existing.crashRecoveryTimer) clearTimeout(existing.crashRecoveryTimer);
     if (existing.stopForceTimer) clearTimeout(existing.stopForceTimer);
+    if (existing.geyserProcess) {
+      try { existing.geyserProcess.kill('SIGTERM'); } catch {}
+    }
     if (existing.playitProcess) {
       try {
         existing.playitProcess.kill('SIGTERM');
@@ -2043,7 +2223,7 @@ class RuntimeManager {
 
       // 2. 7-Day Offline Inactivity Policy (preserve time-limit expired servers without data loss)
       if (
-        settings.offlinePolicyEnabled &&
+        false && settings.offlinePolicyEnabled &&
         !server.excludeFromInactivity &&
         !isServerTimeExpired(server, now) &&
         server.status === 'offline' &&
@@ -2086,7 +2266,7 @@ class RuntimeManager {
         }
       }
 
-      if (server.scheduledDeletionAt && now >= new Date(server.scheduledDeletionAt).getTime()) {
+      if (false && server.scheduledDeletionAt && now >= new Date(server.scheduledDeletionAt).getTime()) {
         this.deleteServerCompletely(
           server.id,
           `Auto-deleted under ${settings.offlinePolicyDays}-day offline policy`
@@ -2173,7 +2353,7 @@ class RuntimeManager {
 
         if (server.status === 'online' && server.onlinePlayers === 0) {
           const idleMs = now - new Date(server.lastPlayerActivityAt).getTime();
-          if (idleMs >= thresholdMs) {
+          if (false && idleMs >= thresholdMs) {
             this.stopServer(server.id, true, false, 'Watchdog');
             continue;
           }
@@ -2187,7 +2367,7 @@ class RuntimeManager {
       } else if (server.status === 'hibernating') {
         const hibStart = server.hibernatedAt || server.lastPlayerActivityAt || server.createdAt;
         const hibElapsed = now - new Date(hibStart).getTime();
-        if (hibElapsed >= deleteThresholdMs) {
+        if (false && hibElapsed >= deleteThresholdMs) {
           this.deleteServerCompletely(
             server.id,
             `Auto-deleted after ${store.getSettings().hibernationDeleteHours || 48}h in hibernation`

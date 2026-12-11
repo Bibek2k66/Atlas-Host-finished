@@ -569,6 +569,11 @@ export const api = {
         body: JSON.stringify({ properties }),
       }
     ),
+  updateServerIcon: (id: string, iconDataUrl: string | null) =>
+    apiRequest<{ server: ServerWithMetrics }>(`/api/servers/${id}/icon`, {
+      method: 'PUT',
+      body: JSON.stringify({ iconDataUrl }),
+    }),
   getPlugins: (id: string) =>
     apiRequest<{ items: PluginEntry[]; folder: 'plugins' | 'mods' }>(`/api/servers/${id}/plugins`),
   togglePlugin: (id: string, fileName: string) =>
