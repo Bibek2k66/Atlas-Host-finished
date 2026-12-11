@@ -103,12 +103,16 @@ export function InstancesDashboard({
     }
   }
 
-  function handleCopyAddress(e: React.MouseEvent, srv: ServerWithMetrics) {
+  function handleCopyAddress(
+    e: React.MouseEvent,
+    srv: ServerWithMetrics,
+    selectedAddress?: string
+  ) {
     e.stopPropagation();
-    const addr =
-      srv.playit.enabled && srv.playit.publicAddress
-        ? srv.playit.publicAddress
-        : `${srv.playit.customIp || '127.0.0.1'}:${srv.port}`;
+    const addr = selectedAddress ||
+      (srv.playit.enabled && (srv.playit.javaAddress || srv.playit.publicAddress)
+        ? (srv.playit.javaAddress || srv.playit.publicAddress)!
+        : `${srv.playit.customIp || '127.0.0.1'}:${srv.port}`);
     navigator.clipboard
       .writeText(addr)
       .then(() => {
@@ -446,10 +450,14 @@ export function InstancesDashboard({
                   ? 'text-amber-500'
                   : 'text-zinc-400';
 
-            const address =
-              srv.playit.enabled && srv.playit.publicAddress
-                ? srv.playit.publicAddress
-                : `${srv.playit.customIp || '127.0.0.1'}:${srv.port}`;
+            const javaAddress =
+
+              srv.playit.javaAddress ||
+
+              srv.playit.publicAddress ||
+
+              (srv.playit.enabled ? 'Not assigned' : `${srv.playit.customIp || '127.0.0.1'}:${srv.port}`);
+            const bedrockAddress = srv.playit.bedrockAddress || '';
 
             return (
               <div
@@ -495,18 +503,36 @@ export function InstancesDashboard({
                                     : 'Offline'}
                         </span>
                         <span aria-hidden="true" className="text-zinc-500">·</span>
-                        <button
-                          type="button"
-                          onClick={(e) => handleCopyAddress(e, srv)}
-                          className="font-mono text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 tabular-nums"
-                        >
-                          <span>{address}</span>
-                          {copiedId === srv.id ? (
-                            <Check className="w-3 h-3 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="text-zinc-500 font-semibold">JAVA IP:</span>
+                            <button
+                              type="button"
+                              onClick={(e) => handleCopyAddress(e, srv, javaAddress)}
+                              className="font-mono text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 tabular-nums"
+                            >
+                              {javaAddress}
+                              {copiedId === srv.id
+                                ? <Check className="w-3 h-3 text-emerald-500" />
+                                : <Copy className="w-3 h-3" />}
+                            </button>
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="text-zinc-500 font-semibold">BEDROCK IP:</span>
+                            {bedrockAddress ? (
+                              <button
+                                type="button"
+                                onClick={(e) => handleCopyAddress(e, srv, bedrockAddress)}
+                                className="font-mono text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 tabular-nums"
+                              >
+                                {bedrockAddress}
+                                <Copy className="w-3 h-3" />
+                              </button>
+                            ) : (
+                              <span className="font-mono text-zinc-500">Not assigned</span>
+                            )}
+                          </span>
+                        </div>
                         <span aria-hidden="true" className="text-zinc-500">·</span>
                         <span className="text-zinc-500 font-mono tabular-nums">
                           Created {new Date(srv.createdAt).toLocaleDateString()}

@@ -268,6 +268,8 @@ export interface PlayitTunnelConfig {
   claimCode: string;
   claimUrl: string;
   publicAddress: string;
+  javaAddress?: string;
+  bedrockAddress?: string;
   customIp: string;
   localTarget: string;
   protocol: 'tcp' | 'tcp+udp';

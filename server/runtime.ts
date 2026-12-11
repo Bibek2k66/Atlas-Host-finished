@@ -44,6 +44,7 @@ import {
 } from './provisioning.ts';
 import { isAdminRole } from './security.ts';
 import { sendMailViaSmtp } from './mailer.ts';
+
 import { compareMcVersionsDesc, SERVERS_ROOT, store } from './store.ts';
 import {
   ensurePlayitBinary,
@@ -54,11 +55,17 @@ import {
   type PreparedLaunchSpec,
 } from './minecraft-installer.ts';
 
+interface ServerPlayitAgent {
+  serverId: string;
+  process: ChildProcessWithoutNullStreams;
+  exchangeProcess?: ChildProcessWithoutNullStreams;
+  stopping: boolean;
+}
+
 interface RuntimeSession {
   serverId: string;
   mode: 'native-java' | 'native-bedrock';
   childProcess?: ChildProcessWithoutNullStreams;
-  playitProcess?: ChildProcessWithoutNullStreams;
   geyserProcess?: ChildProcessWithoutNullStreams;
   geyserStarting?: boolean;
   bootTimer?: NodeJS.Timeout;
@@ -100,6 +107,8 @@ function buildMinecraftDisconnectPacket(messageText: string): Buffer {
 
 class RuntimeManager {
   private sessions = new Map<string, RuntimeSession>();
+  private playitAgents = new Map<string, ServerPlayitAgent>();
+  private playitAgentStarting = new Map<string, Promise<void>>();
   private wakeListeners = new Map<string, net.Server>();
   private stoppingChildren = new Map<string, ChildProcessWithoutNullStreams>();
   private logs = new Map<string, ConsoleLogLine[]>();
@@ -749,6 +758,8 @@ class RuntimeManager {
       claimCode: '',
       claimUrl: '',
       publicAddress: '',
+      javaAddress: '',
+      bedrockAddress: '',
       customIp: '127.0.0.1',
       localTarget: `127.0.0.1:${port}`,
       protocol: 'tcp+udp',
@@ -773,14 +784,12 @@ class RuntimeManager {
     const nextPlayit: PlayitTunnelConfig = { ...server.playit };
 
     if (typeof opts.tomlContent === 'string' && opts.tomlContent.trim()) {
-      const secretMatch = opts.tomlContent.match(/secret_key\s*=\s*"([^"]*)"/);
       const tunnelIdMatch = opts.tomlContent.match(/tunnel_id\s*=\s*"([^"]*)"/);
       const localIpMatch = opts.tomlContent.match(/local_ip\s*=\s*"([^"]*)"/);
-      if (secretMatch) nextPlayit.claimCode = secretMatch[1].trim();
       if (tunnelIdMatch) nextPlayit.tunnelId = tunnelIdMatch[1].trim();
       if (localIpMatch) nextPlayit.customIp = localIpMatch[1].trim() || '127.0.0.1';
       nextPlayit.enabled = true;
-      nextPlayit.status = 'connected';
+      nextPlayit.status = nextPlayit.publicAddress ? 'connected' : 'unclaimed';
     } else {
       if (typeof opts.publicAddress === 'string') {
         nextPlayit.publicAddress = opts.publicAddress.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
@@ -801,9 +810,7 @@ class RuntimeManager {
         nextPlayit.enabled = opts.enabled;
       }
       nextPlayit.status = nextPlayit.enabled
-        ? nextPlayit.publicAddress || nextPlayit.claimCode
-          ? 'connected'
-          : 'unclaimed'
+        ? nextPlayit.publicAddress ? 'connected' : 'unclaimed'
         : 'disconnected';
     }
 
@@ -839,111 +846,234 @@ class RuntimeManager {
   }
 
   private stopPlayitTunnel(serverId: string): void {
-    const session = this.sessions.get(serverId);
-    if (!session?.playitProcess) return;
-    const proc = session.playitProcess;
-    session.playitProcess = undefined;
+    const agent = this.playitAgents.get(serverId);
+    if (!agent || agent.stopping) return;
+
+    agent.stopping = true;
+    this.playitAgents.delete(serverId);
+
     try {
-      proc.kill('SIGTERM');
+      if (agent.exchangeProcess && agent.exchangeProcess.exitCode === null) {
+        agent.exchangeProcess.kill('SIGTERM');
+      }
+    } catch {}
+
+    try {
+      agent.process.kill('SIGTERM');
       setTimeout(() => {
-        if (!proc.killed && proc.exitCode === null) {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+        if (!agent.process.killed && agent.process.exitCode === null) {
+          try { agent.process.kill('SIGKILL'); } catch {}
         }
       }, 2500);
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 
   private async startPlayitTunnel(server: ServerRecord, session: RuntimeSession): Promise<void> {
-    if (!server.playit.enabled) return;
-    this.stopPlayitTunnel(server.id);
+    if (!server.playit.enabled || session.stopping) return;
+
+    const serverId = server.id;
+    const currentAgent = this.playitAgents.get(serverId);
+
+    if (currentAgent && !currentAgent.stopping && currentAgent.process.exitCode === null) {
+      return;
+    }
+
+    const pending = this.playitAgentStarting.get(serverId);
+    if (pending) {
+      await pending;
+      if (this.sessions.get(serverId) !== session || session.stopping) return;
+
+      const agent = this.playitAgents.get(serverId);
+      if (agent && !agent.stopping && agent.process.exitCode === null) return;
+
+      return this.startPlayitTunnel(server, session);
+    }
+
+    const launch = this.launchSharedPlayitAgent(server, session);
+    this.playitAgentStarting.set(serverId, launch);
 
     try {
-      const playitBin = await ensurePlayitBinary((msg) =>
-        this.appendLog(server.id, 'TUNNEL', 'playit.gg', msg)
-      );
-      this.playitBinaryAvailable = true;
+      await launch;
 
-      if (this.sessions.get(server.id) !== session || session.stopping) {
+      if (this.sessions.get(serverId) !== session || session.stopping) {
+        this.stopPlayitTunnel(serverId);
         return;
       }
 
-      const root = getServerRoot(server.id);
-      const secretPath = path.join(root, 'playit.secret');
-      const socketPath = path.join(root, 'playit.sock');
+      const agent = this.playitAgents.get(serverId);
+      if (!agent || agent.stopping || agent.process.exitCode !== null) {
+        return this.startPlayitTunnel(server, session);
+      }
+    } finally {
+      if (this.playitAgentStarting.get(serverId) === launch) {
+        this.playitAgentStarting.delete(serverId);
+      }
+    }
+  }
 
-      const trimmedCode = server.playit.claimCode?.trim() || '';
-      if (/^[a-f0-9]{64}$/i.test(trimmedCode)) {
-        fs.writeFileSync(secretPath, trimmedCode, 'utf8');
+  private async launchSharedPlayitAgent(
+    server: ServerRecord,
+    session: RuntimeSession
+  ): Promise<void> {
+    const serverId = server.id;
+
+    try {
+      const playitBin = await ensurePlayitBinary((msg) =>
+        this.appendLog(serverId, 'TUNNEL', 'playit.gg', msg)
+      );
+      this.playitBinaryAvailable = true;
+
+      if (this.sessions.get(serverId) !== session || session.stopping) return;
+
+      // Every Minecraft server receives its own isolated Playit identity.
+      const safeServer = crypto.createHash('sha256').update(serverId).digest('hex');
+      const root = path.join(process.cwd(), 'data', 'playit-servers', safeServer);
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(root, 0o700); } catch {}
+
+      const secretPath = path.join(root, 'playit.secret');
+      const socketPath = path.join('/tmp', `atlashost-playit-${safeServer.slice(0, 16)}.sock`);
+      const cliPath = path.join(process.cwd(), 'data', 'runtime', 'playit-cli');
+
+      if (fs.existsSync(secretPath)) {
+        try { fs.chmodSync(secretPath, 0o600); } catch {}
       }
 
-      const args = [
+      const hasSecret = fs.existsSync(secretPath);
+      let claimCode = '';
+
+      const logForServer = (message: string) => {
+        this.appendLog(serverId, 'TUNNEL', 'playit.gg', message);
+      };
+
+      // Only servers without their own secret need to be claimed.
+      if (!hasSecret) {
+        try {
+          claimCode = execFileSync(cliPath, ['claim', 'generate'], {
+            encoding: 'utf8',
+            timeout: 15000,
+          }).trim();
+
+          if (!/^[a-zA-Z0-9_-]{4,64}$/.test(claimCode)) {
+            throw new Error('Playit CLI returned an invalid claim code.');
+          }
+
+          const claimUrl = execFileSync(
+            cliPath,
+            ['claim', 'url', '--name', `AtlasHost-${serverId.slice(0, 8)}`, '--type', 'self-managed', claimCode],
+            { encoding: 'utf8', timeout: 15000 }
+          ).trim();
+
+          if (!/^https:\/\/playit\.gg\/claim\/[a-zA-Z0-9_-]+$/.test(claimUrl)) {
+            throw new Error('Playit CLI returned an invalid claim URL.');
+          }
+
+          const latest = store.getServerById(serverId);
+          if (latest) {
+            const updated = store.updateServer(serverId, {
+              playit: {
+                ...latest.playit,
+                claimCode,
+                claimUrl,
+                status: 'unclaimed',
+                lastUpdatedAt: new Date().toISOString(),
+              },
+            });
+
+            if (updated) {
+              this.broadcast({
+                type: 'server:update',
+                serverId,
+                payload: this.enrichServer(updated),
+              });
+            }
+          }
+
+          logForServer(`Playit claim code: ${claimCode} ${claimUrl}`);
+          logForServer('Open this server-specific claim link to activate its Playit agent.');
+        } catch (claimError) {
+          logForServer(`Unable to generate Playit claim link: ${(claimError as Error).message}`);
+          claimCode = '';
+        }
+      } else {
+        logForServer('Using this server’s existing Playit secret.');
+      }
+
+      const child = spawn(playitBin, [
         '--platform-docker',
-        '--secret-path',
-        secretPath,
-        '--socket-path',
-        socketPath,
-      ];
-
-      this.appendLog(
-        server.id,
-        'TUNNEL',
-        'playit.gg',
-        `Starting playit.gg agent targeting 127.0.0.1:${server.port}...`
-      );
-
-      const child = spawn(playitBin, args, {
+        '--secret-path', secretPath,
+        '--socket-path', socketPath,
+      ], {
         cwd: root,
         env: { ...process.env },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      session.playitProcess = child;
+
+      const agent: ServerPlayitAgent = {
+        serverId,
+        process: child,
+        stopping: false,
+      };
+      this.playitAgents.set(serverId, agent);
 
       const handleLine = (raw: string) => {
         const clean = raw.replace(/\x1B\[[0-9;]*m/g, '').trim();
         if (!clean) return;
-        this.appendLog(server.id, 'TUNNEL', 'playit.gg', clean);
 
-        const curr = store.getServerById(server.id);
-        if (!curr) return;
+        logForServer(clean);
 
-        let changed = false;
-        const nextPlayit = { ...curr.playit };
-
-        const claimMatch = clean.match(/https?:\/\/playit\.gg\/claim\/([a-zA-Z0-9_-]+)/i);
-        if (claimMatch) {
-          if (nextPlayit.claimUrl !== claimMatch[0]) {
-            nextPlayit.claimUrl = claimMatch[0];
-            if (!nextPlayit.claimCode) {
-              nextPlayit.claimCode = claimMatch[1];
-            }
-            nextPlayit.status = nextPlayit.publicAddress ? 'connected' : 'unclaimed';
-            changed = true;
-          }
-        }
-
+        const claimMatch = clean.match(/https?:\/\/playit\.gg\/claim\/[a-zA-Z0-9_-]+/i);
         const addrMatch = clean.match(/\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:joinmc\.link|at\.ply\.gg)(?::\d+)?)\b/i);
-        if (addrMatch) {
-          if (nextPlayit.publicAddress !== addrMatch[1] || nextPlayit.status !== 'connected') {
-            nextPlayit.publicAddress = addrMatch[1];
-            nextPlayit.status = 'connected';
-            changed = true;
+        const localPortMatch = clean.match(/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d{2,5})/i);
+
+        if (claimMatch) {
+          const latest = store.getServerById(serverId);
+          if (latest && latest.playit.claimUrl !== claimMatch[0]) {
+            const updated = store.updateServer(serverId, {
+              playit: {
+                ...latest.playit,
+                claimUrl: claimMatch[0],
+                status: latest.playit.publicAddress ? 'connected' : 'unclaimed',
+                lastUpdatedAt: new Date().toISOString(),
+              },
+            });
+            if (updated) {
+              this.broadcast({
+                type: 'server:update',
+                serverId,
+                payload: this.enrichServer(updated),
+              });
+            }
           }
         }
 
-        if (changed) {
-          nextPlayit.lastUpdatedAt = new Date().toISOString();
-          const updatedSrv = store.updateServer(server.id, { playit: nextPlayit });
-          if (updatedSrv) {
+        if (addrMatch) {
+          const latest = store.getServerById(serverId);
+          if (!latest) return;
+
+          const bedrockPort = latest.port <= 55535
+            ? latest.port + 10000
+            : 19132 + ((Number.parseInt(latest.id.replace(/\D/g, ''), 10) || 0) % 30000);
+
+          const matchedPort = localPortMatch ? Number(localPortMatch[1]) : null;
+          const isBedrockTunnel = matchedPort !== null && matchedPort === bedrockPort;
+
+          const updated = store.updateServer(serverId, {
+            playit: {
+              ...latest.playit,
+              ...(isBedrockTunnel
+                ? { bedrockAddress: addrMatch[1] }
+                : { javaAddress: addrMatch[1], publicAddress: addrMatch[1] }),
+              status: 'connected',
+              lastUpdatedAt: new Date().toISOString(),
+            },
+          });
+
+          if (updated) {
             this.broadcast({
               type: 'server:update',
-              serverId: server.id,
-              payload: this.enrichServer(updatedSrv),
+              serverId,
+              payload: this.enrichServer(updated),
             });
           }
         }
@@ -954,7 +1084,7 @@ class RuntimeManager {
         outBuf += chunk.toString('utf8');
         const lines = outBuf.split(/\r?\n/);
         outBuf = lines.pop() ?? '';
-        for (const l of lines) handleLine(l);
+        for (const line of lines) handleLine(line);
       });
 
       let errBuf = '';
@@ -962,25 +1092,79 @@ class RuntimeManager {
         errBuf += chunk.toString('utf8');
         const lines = errBuf.split(/\r?\n/);
         errBuf = lines.pop() ?? '';
-        for (const l of lines) handleLine(l);
+        for (const line of lines) handleLine(line);
       });
+
+      // Exchange the claim only through this server's private daemon socket.
+      if (claimCode) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 500));
+
+        if (
+          this.sessions.get(serverId) === session &&
+          !session.stopping &&
+          !agent.stopping &&
+          child.exitCode === null
+        ) {
+          const exchange = spawn(cliPath, [
+            '--socket-path', socketPath,
+            'claim', 'exchange', claimCode, '--wait', '0',
+          ], {
+            cwd: root,
+            env: { ...process.env },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+
+          agent.exchangeProcess = exchange;
+
+          // Consume output without logging it: never expose provisioned secrets.
+          exchange.stdout.on('data', () => {});
+          exchange.stderr.on('data', () => {});
+
+          exchange.on('exit', (code) => {
+            if (this.playitAgents.get(serverId) !== agent) return;
+            if (code === 0) {
+              logForServer('Playit claim accepted; this server’s secret was provisioned.');
+            } else {
+              logForServer(`Playit claim exchange ended (code=${code ?? 'null'}). Check this server’s claim link and try again.`);
+            }
+          });
+        }
+      }
 
       child.on('exit', (code) => {
         if (outBuf.trim()) handleLine(outBuf);
         if (errBuf.trim()) handleLine(errBuf);
-        if (session.playitProcess === child) {
-          session.playitProcess = undefined;
+
+        if (this.playitAgents.get(serverId) === agent) {
+          this.playitAgents.delete(serverId);
         }
-        if (!session.stopping) {
-          this.appendLog(server.id, 'WARN', 'playit.gg', `Tunnel agent exited (code=${code ?? 'null'})`);
+
+        try {
+          if (agent.exchangeProcess && agent.exchangeProcess.exitCode === null) {
+            agent.exchangeProcess.kill('SIGTERM');
+          }
+        } catch {}
+
+        const latest = store.getServerById(serverId);
+        if (latest?.playit.enabled) {
+          this.appendLog(
+            serverId,
+            'WARN',
+            'playit.gg',
+            `This server's Playit agent exited (code=${code ?? 'null'}).`
+          );
         }
+      });
+
+      child.on('error', (err) => {
+        logForServer(`Playit agent process error: ${err.message}`);
       });
     } catch (err) {
       this.appendLog(
-        server.id,
+        serverId,
         'WARN',
         'playit.gg',
-        `Unable to start playit.gg agent: ${(err as Error).message}`
+        `Unable to start this server's Playit agent: ${(err as Error).message}`
       );
     }
   }
@@ -2161,13 +2345,7 @@ class RuntimeManager {
     if (existing.geyserProcess) {
       try { existing.geyserProcess.kill('SIGTERM'); } catch {}
     }
-    if (existing.playitProcess) {
-      try {
-        existing.playitProcess.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }
+    this.stopPlayitTunnel(serverId);
     this.sessions.delete(serverId);
   }
 
@@ -2231,7 +2409,7 @@ class RuntimeManager {
       ) {
         const offlineDaysMs = (settings.offlinePolicyDays || 7) * 24 * 60 * 60 * 1000;
         const graceMs = (settings.deletionGraceHours || 48) * 60 * 60 * 1000;
-        const offlineElapsed = now - new Date(server.lastOfflineAt).getTime();
+        const offlineElapsed = now - new Date(server.lastOfflineAt || 0).getTime();
 
         if (!server.scheduledDeletionAt && offlineElapsed >= offlineDaysMs) {
           const deleteAt = new Date(now + graceMs).toISOString();
@@ -2254,10 +2432,10 @@ class RuntimeManager {
             message: `Offline for ${settings.offlinePolicyDays} days. Scheduled for deletion on ${new Date(deleteAt).toLocaleString()}.`,
             serverId: server.id,
           });
-          const owner = store.findUserById(server.ownerId);
-          if (owner) {
+          const ownerEmail = String(store.findUserById(server.ownerId)?.email || '');
+          if (ownerEmail.length > 0) {
             this.sendSystemEmail({
-              to: owner.email,
+              to: ownerEmail,
               subject: `Action Required: ${server.name} Scheduled for Deletion`,
               template: 'inactivity_warning',
               previewBody: `Your server "${server.name}" has been offline for ${settings.offlinePolicyDays} days and will be deleted after ${settings.deletionGraceHours}h unless restored.`,
@@ -2266,7 +2444,7 @@ class RuntimeManager {
         }
       }
 
-      if (false && server.scheduledDeletionAt && now >= new Date(server.scheduledDeletionAt).getTime()) {
+      if (false && server.scheduledDeletionAt && now >= new Date(server.scheduledDeletionAt || 0).getTime()) {
         this.deleteServerCompletely(
           server.id,
           `Auto-deleted under ${settings.offlinePolicyDays}-day offline policy`

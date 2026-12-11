@@ -160,7 +160,7 @@ export function buildPlayitToml(server: ServerRecord): string {
     `# Public Endpoint: ${server.playit.publicAddress || '(not configured)'}`,
     `# Custom Bind IP : ${server.playit.customIp || '127.0.0.1'}`,
     '',
-    `secret_key = "${server.playit.claimCode || ''}"`,
+    '# Agent authentication is managed by the Playit agent.',
     '',
     '[[tunnels]]',
     `name = "${server.name.replace(/"/g, '')}"`,
@@ -1044,6 +1044,30 @@ export function deleteServerEntry(serverId: string, relPath: string): void {
   if (target === root) {
     throw new Error('Cannot delete server root directory');
   }
+
+  // AtlasHost permanent core plugin protection.
+  const normalized = path.relative(root, target).split(path.sep).filter(Boolean);
+  const protectedCoreNames = new Set([
+    'playit-minecraft-plugin.jar',
+    'geyser-spigot.jar',
+    'floodgate-spigot.jar',
+    'playit-minecraft-plugin.jar.disabled',
+    'geyser-spigot.jar.disabled',
+    'floodgate-spigot.jar.disabled',
+  ]);
+
+  if (normalized.length === 1 && normalized[0].toLowerCase() === 'plugins') {
+    throw new Error('AtlasHost core plugins folder is protected');
+  }
+
+  if (
+    normalized.length >= 2 &&
+    normalized[0].toLowerCase() === 'plugins' &&
+    protectedCoreNames.has(normalized[1].toLowerCase())
+  ) {
+    throw new Error('AtlasHost core plugin files cannot be deleted');
+  }
+
   if (!fs.existsSync(target)) {
     throw new Error('Path not found');
   }
@@ -1188,6 +1212,18 @@ export function removePluginOrMod(
   const root = getServerRoot(serverId);
   const folder = getPluginOrModFolder(software);
   const target = resolveConfinedPath(root, path.posix.join(folder, path.basename(fileName)));
+
+  const protectedCoreNames = new Set([
+    'playit-minecraft-plugin.jar',
+    'geyser-spigot.jar',
+    'floodgate-spigot.jar',
+    'playit-minecraft-plugin.jar.disabled',
+    'geyser-spigot.jar.disabled',
+    'floodgate-spigot.jar.disabled',
+  ]);
+  if (folder === 'plugins' && protectedCoreNames.has(path.basename(fileName).toLowerCase())) {
+    throw new Error('AtlasHost core plugins cannot be deleted');
+  }
   if (!fs.existsSync(target)) {
     throw new Error('Plugin or mod file not found');
   }

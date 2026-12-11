@@ -477,6 +477,9 @@ export function ConsoleView({
                 </div>
               ) : (
                 visibleLogs.map((line) => {
+                  const claimUrlMatch =
+                    line.message.match(/https?:\/\/playit\.gg\/claim\/[a-zA-Z0-9_-]+/i);
+                  const claimCode = claimUrlMatch?.[0].split('/').pop() || '';
                   const levelClass =
                     line.level === 'CRASH'
                       ? 'text-rose-400 font-semibold'
@@ -499,7 +502,22 @@ export function ConsoleView({
                       <span className={`${levelClass} shrink-0`}>
                         [{line.source}/{line.level}]
                       </span>
-                      <span className="text-[#d4d4d8]">{line.message}</span>
+                      {claimUrlMatch ? (
+                        <span className="text-yellow-300 font-semibold">
+                          Playit claim code: {claimCode}{' '}
+                          <a
+                            href={claimUrlMatch[0]}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline decoration-yellow-400 text-yellow-300 hover:text-yellow-100 cursor-pointer"
+                            title="Open Playit claim page"
+                          >
+                            Click to open
+                          </a>
+                        </span>
+                      ) : (
+                        <span className="text-[#d4d4d8]">{line.message}</span>
+                      )}
                     </div>
                   );
                 })

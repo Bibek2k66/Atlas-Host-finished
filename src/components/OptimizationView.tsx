@@ -36,7 +36,6 @@ export function OptimizationView({ server, onServerUpdate, onNotify }: Optimizat
   const [tunnelEnabled, setTunnelEnabled] = useState(server.playit.enabled);
   const [publicAddress, setPublicAddress] = useState(server.playit.publicAddress || '');
   const [customIp, setCustomIp] = useState(server.playit.customIp || '');
-  const [claimCode, setClaimCode] = useState(server.playit.claimCode || '');
   const [protocol, setProtocol] = useState<'tcp' | 'tcp+udp'>(server.playit.protocol || 'tcp');
   const [savingTunnel, setSavingTunnel] = useState(false);
 
@@ -46,7 +45,6 @@ export function OptimizationView({ server, onServerUpdate, onNotify }: Optimizat
     setTunnelEnabled(server.playit.enabled);
     setPublicAddress(server.playit.publicAddress || '');
     setCustomIp(server.playit.customIp || '');
-    setClaimCode(server.playit.claimCode || '');
     setProtocol(server.playit.protocol || 'tcp');
   }, [server.id]);
 
@@ -75,7 +73,6 @@ export function OptimizationView({ server, onServerUpdate, onNotify }: Optimizat
         enabled: tunnelEnabled,
         publicAddress,
         customIp,
-        claimCode,
         protocol,
       });
       onServerUpdate(res.server);
@@ -231,14 +228,22 @@ export function OptimizationView({ server, onServerUpdate, onNotify }: Optimizat
               className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs font-mono"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium mb-1">Claim Code</label>
-            <input
-              type="text"
-              value={claimCode}
-              onChange={(e) => setClaimCode(e.target.value)}
-              className="w-full px-3.5 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs font-mono"
-            />
+          <div className="p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
+            <label className="block text-xs font-medium mb-2">Playit Account Claim</label>
+            {server.playit.claimUrl ? (
+              <a
+                href={server.playit.claimUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs font-medium text-amber-500 hover:text-amber-400 underline underline-offset-4"
+              >
+                Open Playit claim page
+              </a>
+            ) : (
+              <p className="text-xs text-zinc-500">
+                Enable the tunnel and start the server to generate a Playit claim link.
+              </p>
+            )}
           </div>
           <div>
             <label className="block text-xs font-medium mb-1">Protocol</label>

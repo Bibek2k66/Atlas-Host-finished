@@ -13,7 +13,7 @@ const PLAYIT_ASSET = process.platform === 'win32'
     : 'playit-linux-amd64';
 const PLAYIT_BIN = path.join(RUNTIME_DIR, process.platform === 'win32' ? 'playit.exe' : 'playit');
 const PLAYIT_DOWNLOAD_URL =
-  `https://github.com/playit-cloud/playit-agent/releases/download/v2.0.2/${PLAYIT_ASSET}`;
+  `https://github.com/playit-cloud/playit-agent/releases/download/v2.0.3/${PLAYIT_ASSET}`;
 const JAR_CACHE_DIR = path.join(DATA_ROOT, 'cache');
 
 export function getRequiredJavaMajor(mcVersion: string): 21 | 25 {
@@ -308,7 +308,7 @@ export async function ensureJavaRuntime(
 export function resolvePlayitBinary(): string | null {
   if (fs.existsSync(PLAYIT_BIN)) {
     try {
-      const res = spawnSync(PLAYIT_BIN, ['--version'], {
+      const res = spawnSync(PLAYIT_BIN, ['--help'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 4000,
@@ -333,7 +333,7 @@ export async function ensurePlayitBinary(log: (msg: string) => void): Promise<st
 
   pendingPlayitInstall = (async () => {
     fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-    log('Downloading standalone playit.gg tunnel agent (v2.0.2)...');
+    log('Downloading standalone playit.gg tunnel agent (v2.0.3)...');
     await downloadFileStrict(PLAYIT_DOWNLOAD_URL, PLAYIT_BIN, (mb, totalMb) => {
       log(
         totalMb
